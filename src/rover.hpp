@@ -1,5 +1,7 @@
 #pragma once
 
+#include "settings.hpp"
+
 #include <array>
 #include <optional>
 #include <string_view>

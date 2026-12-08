@@ -2,6 +2,7 @@
 #include "renderer.hpp"
 #include "rover.hpp"
 #include "rover_model.hpp"
+#include "settings.hpp"
 #include "terrain.hpp"
 
 #include <algorithm>
@@ -32,10 +33,8 @@ struct UsbRadio {
     std::optional<RoverCamera> cameraPosition;
 };
 
-std::optional<UsbRadio> pollUsbRadio() {
-    constexpr float throttleDeadZone = 0.25f;
-    constexpr float steeringDeadZone = 0.15f;
-    constexpr float lookDeadZone = 0.08f;
+std::optional<UsbRadio> pollUsbRadio(const RadioSettings& radio) {
+    const int lastRequiredAxis = std::max({radio.forwardAxis, radio.steeringAxis, radio.lookUpAxis, radio.lookRightAxis});
     for (int joystick = GLFW_JOYSTICK_1; joystick <= GLFW_JOYSTICK_LAST; ++joystick) {
         const char* deviceName = glfwGetJoystickName(joystick);
         if (!deviceName) {
@@ -56,22 +55,21 @@ std::optional<UsbRadio> pollUsbRadio() {
 
         int axisCount = 0;
         const float* axes = glfwGetJoystickAxes(joystick, &axisCount);
-        if (axes && axisCount >= 4) {
-            constexpr int cameraAxis = 5;  // CH6 in EdgeTX Classic USB mode.
+        if (axes && axisCount > lastRequiredAxis) {
             std::optional<RoverCamera> position;
-            if (axisCount > cameraAxis && std::isfinite(axes[cameraAxis])) {
-                const float value = axes[cameraAxis];
-                if (value < -0.5f) position = RoverCamera::mast;
-                else if (value > 0.5f) position = RoverCamera::rear;
+            if (axisCount > radio.cameraAxis && std::isfinite(axes[radio.cameraAxis])) {
+                const float value = axes[radio.cameraAxis];
+                if (value < -radio.cameraSwitchThreshold) position = RoverCamera::mast;
+                else if (value > radio.cameraSwitchThreshold) position = RoverCamera::rear;
                 else position = RoverCamera::front;
             }
             return UsbRadio{
                 .joystick = joystick,
                 .sticks = {
-                    .forward = applyStickDeadZone(axes[2], throttleDeadZone),
-                    .turn = applyStickDeadZone(axes[3], steeringDeadZone),
-                    .lookUp = -applyStickDeadZone(axes[1], lookDeadZone),
-                    .lookRight = applyStickDeadZone(axes[0], lookDeadZone),
+                    .forward = applyStickDeadZone(axes[radio.forwardAxis], radio.forwardDeadZone),
+                    .turn = applyStickDeadZone(axes[radio.steeringAxis], radio.steeringDeadZone),
+                    .lookUp = -applyStickDeadZone(axes[radio.lookUpAxis], radio.lookDeadZone),
+                    .lookRight = applyStickDeadZone(axes[radio.lookRightAxis], radio.lookDeadZone),
                 },
                 .cameraPosition = position,
             };
@@ -86,6 +84,8 @@ struct RadioCameraPosition {
 };
 
 struct AppInput {
+    explicit AppInput(const ConsoleSettings& settings) : console(settings) {}
+
     DriveMode mode = DriveMode::manual;
     RoverCamera camera = RoverCamera::mast;
     bool consoleOpen = false;
@@ -257,6 +257,7 @@ struct Glfw {
 };
 
 void run() {
+    const auto settings = loadSettings(executableDirectory() / "mars.ini");
     auto model = loadRoverModel();
     const Glfw glfw;
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
@@ -278,11 +279,11 @@ void run() {
     const Terrain terrain;
     Rover rover(terrain, model.chassis, model.wheels, model.cameras);
     Renderer renderer(window.get(), terrain, std::move(model));
-    AppInput input;
+    AppInput input(settings.console);
     connectInput(window.get(), input);
 
     bool radioConnected = false;
-    constexpr double frameInterval = 1.0 / 30.0;
+    const double frameInterval = 1.0 / settings.frameRate;
     double previous = glfwGetTime();
     while (!glfwWindowShouldClose(window.get())) {
         glfwPollEvents();
@@ -307,7 +308,7 @@ void run() {
             glfwWaitEventsTimeout(frameInterval - elapsed);
             continue;
         }
-        const auto seconds = static_cast<float>(std::min(elapsed, 0.05));
+        const auto seconds = static_cast<float>(std::min(elapsed, settings.maxFrameSeconds));
         previous = now;
         const glm::vec2 extent(width, height);
         const float aspect = extent.x / extent.y;
@@ -315,7 +316,7 @@ void run() {
         if (const auto order = std::exchange(input.order, std::nullopt)) rover.start(*order, input.camera);
         const bool focused = glfwGetWindowAttrib(window.get(), GLFW_FOCUSED);
         const bool manualMode = input.mode == DriveMode::manual;
-        const auto radio = pollUsbRadio();
+        const auto radio = pollUsbRadio(settings.radio);
         input.updateRadioCamera(radio);
         if (radioConnected != radio.has_value()) {
             radioConnected = radio.has_value();
@@ -345,7 +346,7 @@ void run() {
 }
 
 int main(int argc, char** argv) {
-    constexpr char usage[] = "Usage: mars [--help]\n";
+    constexpr char usage[] = "Usage: mars [--help]\nReads mars.ini beside the executable.\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::fputs(usage, stdout);
         return 0;

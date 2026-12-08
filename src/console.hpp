@@ -16,11 +16,12 @@ struct ConsoleView {
     std::size_t caret;
     std::span<const std::string> log;
     std::array<std::string_view, 6> suggestions;
-    std::string_view guide;
+    std::string guide;
 };
 
 class CommandConsole {
 public:
+    explicit CommandConsole(const ConsoleSettings& settings);
     void insert(unsigned int codepoint);
     void erasePrevious();
     void eraseNext();
@@ -35,11 +36,15 @@ private:
     void append(std::string message);
     std::size_t wordStart() const;
 
+    const ConsoleSettings settings_;
+    const std::string defaultMoveText_;
+    const std::string defaultTurnText_;
+    const std::string defaultTiltText_;
     std::string input_;
     std::size_t caret_ = 0;
     std::vector<std::string> history_;
     std::size_t historyIndex_ = 0;
     std::string historyDraft_;
     std::size_t historyDraftCaret_ = 0;
-    std::vector<std::string> log_{"Type help or start with move forward 40m."};
+    std::vector<std::string> log_;
 };

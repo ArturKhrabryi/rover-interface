@@ -1,4 +1,5 @@
 #include "rover_model.hpp"
+#include "settings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,16 +11,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace {
 constexpr char modelName[] = "rover-mesh.bin";
@@ -50,20 +41,6 @@ static_assert(sizeof(StaticModelPart) == 28);
 static_assert(sizeof(RoverPart) == 32);
 static_assert(sizeof(RoverWheels) == roverWheelCount * 16);
 static_assert(sizeof(RoverCameraRig) == 40);
-
-std::filesystem::path modelPath() {
-#ifdef _WIN32
-    std::array<wchar_t, 32768> buffer;
-    const auto length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (length == 0 || length >= buffer.size()) {
-        throw std::runtime_error("Could not locate the application on disk");
-    }
-    const std::filesystem::path executable(std::wstring_view(buffer.data(), length));
-#else
-    const auto executable = std::filesystem::read_symlink("/proc/self/exe");
-#endif
-    return executable.parent_path() / modelName;
-}
 
 [[noreturn]] void invalidModel(std::string_view reason) {
     throw std::runtime_error("Invalid rover-mesh.bin (" + std::string(reason) + ")");
@@ -142,7 +119,7 @@ std::vector<RoverPart> readParts(ModelReader& reader, std::uint32_t count, bool 
 }
 
 RoverModel loadRoverModel() {
-    ModelReader reader(modelPath());
+    ModelReader reader(executableDirectory() / modelName);
     const auto header = reader.read<ModelHeader>();
     const bool hasCameras = header.signature == modelSignature;
     const bool articulated = hasCameras || header.signature == wheelModelSignature;

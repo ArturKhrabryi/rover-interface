@@ -48,7 +48,7 @@ add_custom_command(
 )
 
 add_executable(mars src/main.cpp src/terrain.cpp src/renderer.cpp src/hud.cpp src/surface_material.cpp src/rover.cpp src/console.cpp
-    src/rover_model.cpp ${shader_headers} "${regolith_header}")
+    src/rover_model.cpp src/settings.cpp ${shader_headers} "${regolith_header}")
 target_compile_features(mars PRIVATE cxx_std_20)
 set_target_properties(mars PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(mars PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -61,4 +61,12 @@ add_custom_target(mars_rover_asset
     DEPENDS "${rover_asset}"
     VERBATIM
 )
-add_dependencies(mars mars_rover_asset)
+set(mars_ini "${CMAKE_CURRENT_SOURCE_DIR}/mars.ini")
+set(copy_default_ini "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_default_ini.cmake")
+add_custom_target(mars_config
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mars>"
+    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${mars_ini}" "-DOUTPUT=$<TARGET_FILE_DIR:mars>/mars.ini" -P "${copy_default_ini}"
+    DEPENDS "${mars_ini}" "${copy_default_ini}"
+    VERBATIM
+)
+add_dependencies(mars mars_rover_asset mars_config)

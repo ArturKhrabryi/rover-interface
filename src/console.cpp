@@ -12,13 +12,17 @@ namespace {
 constexpr std::size_t maxInput = 60;
 constexpr std::size_t maxLog = 4;
 constexpr std::size_t maxHistory = 100;
-constexpr float defaultMoveMeters = 10.0f;
-constexpr float defaultTurnDegrees = 45.0f;
-constexpr float defaultTiltDegrees = 15.0f;
 constexpr char cameraUsage[] = "camera mast/front/rear/debug";
 
 bool isTiltDirection(std::string_view direction) {
     return direction == "up" || direction == "down";
+}
+
+std::string amountLabel(float value, std::string_view unit) {
+    std::array<char, 64> buffer;
+    const auto formatted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value, std::chars_format::fixed);
+    std::string result(buffer.data(), formatted.ptr);
+    return result.append(unit);
 }
 
 struct Words {
@@ -75,6 +79,12 @@ std::optional<double> coordinate(const Words& words, std::size_t& index, std::st
 }
 }
 
+CommandConsole::CommandConsole(const ConsoleSettings& settings)
+    : settings_(settings), defaultMoveText_(amountLabel(settings.defaultMoveMeters, "m")),
+      defaultTurnText_(amountLabel(settings.defaultTurnDegrees, "deg")),
+      defaultTiltText_(amountLabel(settings.defaultTiltDegrees, "deg")),
+      log_{"Type help or start with move forward " + defaultMoveText_ + "."} {}
+
 void CommandConsole::insert(unsigned int codepoint) {
     if (codepoint >= 'A' && codepoint <= 'Z') {
         codepoint += 'a' - 'A';
@@ -116,7 +126,7 @@ std::size_t CommandConsole::wordStart() const {
 }
 
 ConsoleView CommandConsole::view() const {
-    ConsoleView result{input_, caret_, log_, {}, "move forward 10m / goto 18.44500 77.45120 / camera debug"};
+    ConsoleView result{input_, caret_, log_, {}, "move forward " + defaultMoveText_ + " / goto 18.44500 77.45120 / camera debug"};
     const auto start = wordStart();
     const auto words = split(std::string_view(input_).substr(0, start));
     const auto prefix = std::string_view(input_).substr(start, caret_ - start);
@@ -126,19 +136,25 @@ ConsoleView CommandConsole::view() const {
         options = {"move", "turn", "goto", "stop", "help", "camera"};
     }
     if (command == "move") {
-        result.guide = "Default distance is 10m. move goes forward";
+        result.guide = "Default distance is " + defaultMoveText_ + ". move goes forward";
         if (words.count == 1) options = {"forward", "backward"};
-        if (words.count == 2) options = {"10m", "40m", "100m"};
+        if (words.count == 2) {
+            options = {defaultMoveText_, settings_.maxMoveMeters >= 40.0f ? "40m" : "",
+                       settings_.maxMoveMeters >= 100.0f ? "100m" : ""};
+        }
     } else if (command == "turn") {
         const auto direction = words.count == 1 ? prefix : words.word[1];
         const bool tilt = isTiltDirection(direction);
-        result.guide = tilt ? "Mast tilt defaults to 15deg" : "turn left/right 45deg, up/down 15deg. Default direction is right";
+        result.guide = tilt ? "Mast tilt defaults to " + defaultTiltText_
+                            : "turn left/right " + defaultTurnText_ + ", up/down " + defaultTiltText_ + ". Default direction is right";
         if (words.count == 1) options = {"right", "left", "up", "down"};
         if (words.count == 2) {
             if (tilt) {
-                options = {"15deg", "30deg", "45deg"};
+                options = {defaultTiltText_, settings_.maxAngleDegrees >= 30.0f ? "30deg" : "",
+                           settings_.maxAngleDegrees >= 45.0f ? "45deg" : ""};
             } else {
-                options = {"45deg", "90deg", "180deg"};
+                options = {defaultTurnText_, settings_.maxAngleDegrees >= 90.0f ? "90deg" : "",
+                           settings_.maxAngleDegrees >= 180.0f ? "180deg" : ""};
             }
         }
     } else if (command == "goto") {
@@ -155,7 +171,7 @@ ConsoleView CommandConsole::view() const {
     }
     std::size_t index = 0;
     for (const auto option : options) {
-        if (!option.empty() && option.starts_with(prefix)) {
+        if (!option.empty() && option.starts_with(prefix) && std::ranges::find(result.suggestions, option) == result.suggestions.end()) {
             result.suggestions[index++] = option;
         }
     }
@@ -224,15 +240,16 @@ std::optional<ConsoleCommand> CommandConsole::submit(RoverCamera camera) {
     const auto command = words.word[0];
     const auto direction = words.word[1];
     if (command == "move") {
-        const auto distance = measure(words, "m", 1000.0f, defaultMoveMeters);
+        const auto distance = measure(words, "m", settings_.maxMoveMeters, settings_.defaultMoveMeters);
         if (distance && (direction.empty() || direction == "forward" || direction == "backward")) {
             append("Move accepted. Stops at the map edge.");
             return RoverOrder{.kind = OrderKind::move, .amount = direction == "backward" ? -*distance : *distance};
         }
-        append("Use move, move forward 40m or move backward.");
+        append("Use move, move forward " + defaultMoveText_ + " or move backward.");
     } else if (command == "turn") {
         const bool tilt = isTiltDirection(direction);
-        const auto angle = measure(words, "deg", 360.0f, tilt ? defaultTiltDegrees : defaultTurnDegrees);
+        const auto angle = measure(words, "deg", settings_.maxAngleDegrees,
+                                   tilt ? settings_.defaultTiltDegrees : settings_.defaultTurnDegrees);
         if (angle && (direction.empty() || tilt || direction == "left" || direction == "right")) {
             if (tilt && camera != RoverCamera::mast) {
                 append("Select camera mast to adjust tilt.");
@@ -242,7 +259,7 @@ std::optional<ConsoleCommand> CommandConsole::submit(RoverCamera camera) {
             return RoverOrder{.kind = tilt ? OrderKind::tilt : OrderKind::turn,
                               .amount = glm::radians(direction == "left" || direction == "down" ? -*angle : *angle)};
         }
-        append("Use turn, turn left 90deg or turn up.");
+        append("Use turn, turn left " + defaultTurnText_ + " or turn up.");
     } else if (command == "goto") {
         if (words.count == 1) {
             append("Returning to the spawn point.");
@@ -275,8 +292,8 @@ std::optional<ConsoleCommand> CommandConsole::submit(RoverCamera camera) {
         append("Braking.");
         return RoverOrder{.kind = OrderKind::stop};
     } else if (words.count == 1 && command == "help") {
-        append("move forward/backward 10m, default direction forward");
-        append("turn left/right 45deg, up/down 15deg, default right");
+        append("move forward/backward " + defaultMoveText_ + ", default direction forward");
+        append("turn left/right " + defaultTurnText_ + ", up/down " + defaultTiltText_ + ", default right");
         append("goto returns to spawn / goto 18.44500 77.45120 / stop");
         append(cameraUsage);
     } else {
