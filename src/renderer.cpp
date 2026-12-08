@@ -1,0 +1,711 @@
+#include "renderer.hpp"
+#include "hud.hpp"
+#include "rover_model.hpp"
+#include "surface_material.hpp"
+#include "terrain.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#define VULKAN_HPP_NO_STRUCT_CONSTRUCTORS
+#define GLFW_INCLUDE_NONE
+#include <vulkan/vulkan_raii.hpp>
+#include <GLFW/glfw3.h>
+#include <glm/geometric.hpp>
+#include <glm/matrix.hpp>
+
+#include "hud_vert.hpp"
+#include "hud_frag.hpp"
+#include "rover_vert.hpp"
+#include "rover_frag.hpp"
+#include "terrain_vert.hpp"
+#include "terrain_frag.hpp"
+
+namespace {
+constexpr auto noTimeout = std::numeric_limits<std::uint64_t>::max();
+constexpr const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+constexpr std::size_t hudVertexCapacity = 5'120;
+constexpr glm::vec4 skyColor{0.40f, 0.262f, 0.202f, 1.0f};
+constexpr auto hostMemory = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+constexpr auto sceneStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+
+struct Buffer {
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::Buffer handle{nullptr};
+};
+
+struct Texture {
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::Image image{nullptr};
+    vk::raii::ImageView view{nullptr};
+    vk::raii::Sampler sampler{nullptr};
+};
+
+struct SceneParams {
+    glm::mat4 viewProjection;
+    glm::vec4 eyePosition;
+    glm::vec4 sunAndScale;
+    glm::vec4 sky;
+};
+
+struct RoverSceneParams {
+    glm::mat4 clipFromPart;
+    glm::vec4 eyePosition;
+    glm::vec4 sunDirection;
+    glm::vec4 chassisUp;
+};
+
+static_assert(sizeof(SceneParams) == 112);
+constexpr std::uint32_t roverPushSize = sizeof(RoverSceneParams) + sizeof(glm::vec4);
+static_assert(roverPushSize == 128);
+
+struct PresentImage {
+    vk::raii::ImageView view;
+    vk::raii::Framebuffer framebuffer;
+    vk::raii::Semaphore rendered;
+};
+
+struct Swapchain {
+    vk::raii::SwapchainKHR handle{nullptr};
+    vk::Extent2D extent;
+    vk::raii::DeviceMemory depthMemory{nullptr};
+    vk::raii::Image depthImage{nullptr};
+    vk::raii::ImageView depthView{nullptr};
+    std::vector<PresentImage> images;
+};
+}
+
+struct Renderer::Impl {
+    vk::raii::Context context;
+    vk::raii::Instance instance{nullptr};
+    vk::raii::SurfaceKHR surface{nullptr};
+    vk::raii::PhysicalDevice physical{nullptr};
+    vk::raii::Device device{nullptr};
+    vk::raii::Queue graphics{nullptr};
+    vk::raii::Queue present{nullptr};
+    std::uint32_t graphicsFamily = 0;
+    std::uint32_t presentFamily = 0;
+
+    Buffer geometry;
+    vk::DeviceSize indexOffset = 0;
+    std::uint32_t indexCount = 0;
+    Buffer roverGeometry;
+    vk::DeviceSize roverIndexOffset = 0;
+    std::vector<RoverPart> roverParts;
+    vk::raii::CommandPool commandPool{nullptr};
+    vk::raii::CommandBuffer command{nullptr};
+    vk::raii::Fence frameDone{nullptr};
+    vk::raii::Semaphore acquired{nullptr};
+
+    Buffer hudGeometry;
+    void* hudMapped = nullptr;
+    std::vector<hud::Vertex> hudVertices;
+    std::optional<double> fpsSampleStart;
+    std::uint32_t presentedFrames = 0;
+    float framesPerSecond = 0.0f;
+    Texture surfaceMap;
+    Texture hudAtlas;
+    std::vector<Texture> roverTextures;
+    vk::raii::DescriptorSetLayout textureLayout{nullptr};
+    vk::raii::DescriptorPool texturePool{nullptr};
+    vk::raii::DescriptorSet surfaceDescriptor{nullptr};
+    vk::raii::DescriptorSet hudDescriptor{nullptr};
+    std::vector<vk::raii::DescriptorSet> roverDescriptors;
+    vk::raii::PipelineLayout hudLayout{nullptr};
+
+    vk::Format colorFormat = vk::Format::eUndefined;
+    vk::Format depthFormat = vk::Format::eUndefined;
+    vk::raii::PipelineLayout layout{nullptr};
+    vk::raii::PipelineLayout roverLayout{nullptr};
+    vk::raii::RenderPass renderPass{nullptr};
+    vk::raii::Pipeline pipeline{nullptr};
+    vk::raii::Pipeline hudPipeline{nullptr};
+    vk::raii::Pipeline roverPipeline{nullptr};
+    std::optional<Swapchain> swapchain;
+    vk::Extent2D framebufferSize{};
+
+    Impl(GLFWwindow* window, const Terrain& terrain, const RoverModel& model) : roverParts(model.parts) {
+        std::uint32_t extensionCount = 0;
+        const char** extensions = glfwGetRequiredInstanceExtensions(&extensionCount);
+        if (!extensions) {
+            throw std::runtime_error("GLFW could not find a Vulkan loader with window surface support");
+        }
+        const vk::ApplicationInfo application{.pApplicationName = "Mars Surface", .apiVersion = VK_API_VERSION_1_0};
+        instance = vk::raii::Instance(context, {
+            .pApplicationInfo = &application,
+            .enabledExtensionCount = extensionCount,
+            .ppEnabledExtensionNames = extensions,
+        });
+        VkSurfaceKHR nativeSurface = VK_NULL_HANDLE;
+        if (glfwCreateWindowSurface(static_cast<VkInstance>(*instance), window, nullptr, &nativeSurface) != VK_SUCCESS) {
+            throw std::runtime_error("Could not create the Vulkan window surface");
+        }
+        surface = vk::raii::SurfaceKHR(instance, nativeSurface);
+        selectDevice();
+
+        constexpr float priority = 1.0f;
+        const std::array queues{
+            vk::DeviceQueueCreateInfo{.queueFamilyIndex = graphicsFamily, .queueCount = 1, .pQueuePriorities = &priority},
+            vk::DeviceQueueCreateInfo{.queueFamilyIndex = presentFamily, .queueCount = 1, .pQueuePriorities = &priority},
+        };
+        device = vk::raii::Device(physical, {
+            .queueCreateInfoCount = graphicsFamily == presentFamily ? 1u : 2u,
+            .pQueueCreateInfos = queues.data(),
+            .enabledExtensionCount = 1,
+            .ppEnabledExtensionNames = &swapchainExtension,
+        });
+        graphics = device.getQueue(graphicsFamily, 0);
+        present = device.getQueue(presentFamily, 0);
+
+        commandPool = device.createCommandPool({.flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
+                                                  .queueFamilyIndex = graphicsFamily});
+        auto commands = device.allocateCommandBuffers({.commandPool = *commandPool, .commandBufferCount = 1});
+        command = std::move(commands.front());
+        frameDone = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
+        acquired = device.createSemaphore({});
+        const auto terrainVertices = std::as_bytes(std::span(terrain.vertices()));
+        geometry = uploadGeometry(terrainVertices, std::as_bytes(std::span(terrain.indices())));
+        indexOffset = terrainVertices.size();
+        indexCount = static_cast<std::uint32_t>(terrain.indices().size());
+        const auto roverVertices = std::as_bytes(std::span(model.vertices));
+        roverGeometry = uploadGeometry(roverVertices, std::as_bytes(std::span(model.indices)));
+        roverIndexOffset = roverVertices.size();
+        createTextures(terrain, model.textures);
+        const vk::PushConstantRange scene{.stageFlags = sceneStages, .size = sizeof(SceneParams)};
+        layout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*textureLayout,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &scene});
+        const vk::PushConstantRange roverScene{.stageFlags = sceneStages, .size = roverPushSize};
+        roverLayout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*textureLayout,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &roverScene});
+        hudLayout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*textureLayout});
+        hudVertices.reserve(hudVertexCapacity);
+        constexpr auto bufferSize = hudVertexCapacity * sizeof(hud::Vertex);
+        hudGeometry = createBuffer(bufferSize, vk::BufferUsageFlagBits::eVertexBuffer, hostMemory);
+        hudMapped = hudGeometry.memory.mapMemory(0, bufferSize);
+    }
+
+    ~Impl() {
+        device.getDispatcher()->vkDeviceWaitIdle(static_cast<VkDevice>(*device));
+        hudGeometry.memory.unmapMemory();
+    }
+
+    void selectDevice() {
+        for (const auto& candidate : instance.enumeratePhysicalDevices()) {
+            const auto extensions = candidate.enumerateDeviceExtensionProperties();
+            if (!std::ranges::any_of(extensions, [](const auto& extension) {
+                    return std::strcmp(extension.extensionName, swapchainExtension) == 0;
+                })) {
+                continue;
+            }
+            const auto families = candidate.getQueueFamilyProperties();
+            std::optional<std::uint32_t> graphicsIndex;
+            std::optional<std::uint32_t> presentIndex;
+            for (std::uint32_t index = 0; index < families.size(); ++index) {
+                const bool canDraw = static_cast<bool>(families[index].queueFlags & vk::QueueFlagBits::eGraphics);
+                const bool canPresent = candidate.getSurfaceSupportKHR(index, *surface);
+                if (canDraw) {
+                    graphicsIndex = index;
+                }
+                if (canPresent) {
+                    presentIndex = index;
+                }
+                if (canDraw && canPresent) {
+                    break;
+                }
+            }
+            if (!graphicsIndex || !presentIndex || candidate.getSurfaceFormatsKHR(*surface).empty()) {
+                continue;
+            }
+            for (const auto format : {vk::Format::eD32Sfloat, vk::Format::eD16Unorm}) {
+                if (candidate.getFormatProperties(format).optimalTilingFeatures
+                    & vk::FormatFeatureFlagBits::eDepthStencilAttachment) {
+                    depthFormat = format;
+                    break;
+                }
+            }
+            if (depthFormat != vk::Format::eUndefined) {
+                physical = candidate;
+                graphicsFamily = *graphicsIndex;
+                presentFamily = *presentIndex;
+                return;
+            }
+        }
+        throw std::runtime_error("No Vulkan device supports graphics, presentation and a depth buffer");
+    }
+
+    vk::raii::DeviceMemory allocate(vk::MemoryRequirements requirements, vk::MemoryPropertyFlags flags) const {
+        const auto properties = physical.getMemoryProperties();
+        for (std::uint32_t index = 0; index < properties.memoryTypeCount; ++index) {
+            if ((requirements.memoryTypeBits & (1u << index)) &&
+                (properties.memoryTypes[index].propertyFlags & flags) == flags) {
+                return device.allocateMemory({.allocationSize = requirements.size, .memoryTypeIndex = index});
+            }
+        }
+        throw std::runtime_error("No compatible Vulkan memory type");
+    }
+
+    Buffer createBuffer(vk::DeviceSize size, vk::BufferUsageFlags usage, vk::MemoryPropertyFlags memory) const {
+        Buffer buffer;
+        buffer.handle = device.createBuffer({.size = size, .usage = usage});
+        buffer.memory = allocate(buffer.handle.getMemoryRequirements(), memory);
+        buffer.handle.bindMemory(*buffer.memory, 0);
+        return buffer;
+    }
+
+    Buffer uploadGeometry(std::span<const std::byte> vertices, std::span<const std::byte> indices) {
+        const vk::DeviceSize size = vertices.size() + indices.size();
+        const auto staging = createBuffer(size, vk::BufferUsageFlagBits::eTransferSrc, hostMemory);
+        auto buffer = createBuffer(size, vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eVertexBuffer
+                                          | vk::BufferUsageFlagBits::eIndexBuffer, vk::MemoryPropertyFlagBits::eDeviceLocal);
+        auto* mapped = static_cast<std::byte*>(staging.memory.mapMemory(0, size));
+        std::memcpy(mapped, vertices.data(), vertices.size());
+        std::memcpy(mapped + vertices.size(), indices.data(), indices.size());
+        staging.memory.unmapMemory();
+
+        command.reset();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        command.copyBuffer(*staging.handle, *buffer.handle, vk::BufferCopy{.size = size});
+        const vk::MemoryBarrier barrier{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eVertexAttributeRead | vk::AccessFlagBits::eIndexRead,
+        };
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eVertexInput,
+                                {}, barrier, {}, {});
+        command.end();
+        graphics.submit(vk::SubmitInfo{.commandBufferCount = 1, .pCommandBuffers = &*command});
+        graphics.waitIdle();
+        return buffer;
+    }
+
+    Texture uploadTexture(std::span<const std::uint8_t> pixels, vk::Extent3D extent, vk::Format format,
+                          std::uint32_t mipLevels, vk::SamplerAddressMode addressMode) {
+        const auto staging = createBuffer(pixels.size(), vk::BufferUsageFlagBits::eTransferSrc, hostMemory);
+        std::memcpy(staging.memory.mapMemory(0, pixels.size()), pixels.data(), pixels.size());
+        staging.memory.unmapMemory();
+
+        Texture texture;
+        texture.image = device.createImage({.imageType = vk::ImageType::e2D, .format = format, .extent = extent,
+            .mipLevels = mipLevels, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled});
+        texture.memory = allocate(texture.image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
+        texture.image.bindMemory(*texture.memory, 0);
+
+        std::vector<vk::BufferImageCopy> regions;
+        regions.reserve(mipLevels);
+        vk::DeviceSize offset = 0;
+        for (std::uint32_t level = 0; level < mipLevels; ++level) {
+            const auto width = std::max(1u, extent.width >> level);
+            const auto height = std::max(1u, extent.height >> level);
+            regions.push_back({.bufferOffset = offset,
+                .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .mipLevel = level, .layerCount = 1},
+                .imageExtent = {.width = width, .height = height, .depth = 1}});
+            offset += static_cast<vk::DeviceSize>(width) * height * 4;
+        }
+
+        command.reset();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        vk::ImageMemoryBarrier transition{
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined, .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = *texture.image,
+            .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = mipLevels, .layerCount = 1},
+        };
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer,
+                                {}, {}, {}, transition);
+        command.copyBufferToImage(*staging.handle, *texture.image, vk::ImageLayout::eTransferDstOptimal, regions);
+        transition.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        transition.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+        transition.oldLayout = vk::ImageLayout::eTransferDstOptimal;
+        transition.newLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader,
+                                {}, {}, {}, transition);
+        command.end();
+        graphics.submit(vk::SubmitInfo{.commandBufferCount = 1, .pCommandBuffers = &*command});
+        graphics.waitIdle();
+
+        texture.view = device.createImageView({.image = *texture.image, .viewType = vk::ImageViewType::e2D,
+            .format = format, .subresourceRange = transition.subresourceRange});
+        texture.sampler = device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
+            .mipmapMode = vk::SamplerMipmapMode::eLinear, .addressModeU = addressMode, .addressModeV = addressMode,
+            .addressModeW = addressMode, .maxLod = static_cast<float>(mipLevels - 1)});
+        return texture;
+    }
+
+    void createTextures(const Terrain& terrain, std::span<const RoverTexture> modelTextures) {
+        surfaceMap = uploadTexture(surfaceMaterial::buildTexture(), {surfaceMaterial::tileSize, surfaceMaterial::tileSize, 1},
+            vk::Format::eR8G8B8A8Unorm, surfaceMaterial::mipLevels, vk::SamplerAddressMode::eRepeat);
+        hudAtlas = uploadTexture(hud::buildAtlas(terrain), {hud::atlasWidth, hud::atlasHeight, 1},
+            vk::Format::eR8G8B8A8Srgb, 1, vk::SamplerAddressMode::eClampToEdge);
+        roverTextures.reserve(modelTextures.size());
+        for (const auto& texture : modelTextures) {
+            roverTextures.push_back(uploadTexture(texture.pixels, {texture.width, texture.height, 1},
+                vk::Format::eR8G8B8A8Srgb, texture.mipLevels, vk::SamplerAddressMode::eRepeat));
+        }
+        constexpr auto samplerType = vk::DescriptorType::eCombinedImageSampler;
+        const vk::DescriptorSetLayoutBinding binding{.binding = 0, .descriptorType = samplerType, .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eFragment};
+        textureLayout = device.createDescriptorSetLayout({.bindingCount = 1, .pBindings = &binding});
+        const auto setCount = static_cast<std::uint32_t>(roverTextures.size() + 2);
+        const vk::DescriptorPoolSize samplerPool{.type = samplerType, .descriptorCount = setCount};
+        texturePool = device.createDescriptorPool({.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+            .maxSets = setCount, .poolSizeCount = 1, .pPoolSizes = &samplerPool});
+        const std::vector layouts(setCount, *textureLayout);
+        auto sets = device.allocateDescriptorSets({.descriptorPool = *texturePool,
+            .descriptorSetCount = setCount, .pSetLayouts = layouts.data()});
+        surfaceDescriptor = std::move(sets[0]);
+        hudDescriptor = std::move(sets[1]);
+        const auto bindTexture = [&](const Texture& texture, vk::DescriptorSet set) {
+            const vk::DescriptorImageInfo image{.sampler = *texture.sampler, .imageView = *texture.view,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+            device.updateDescriptorSets(vk::WriteDescriptorSet{.dstSet = set, .descriptorCount = 1,
+                .descriptorType = samplerType, .pImageInfo = &image}, {});
+        };
+        bindTexture(surfaceMap, *surfaceDescriptor);
+        bindTexture(hudAtlas, *hudDescriptor);
+        roverDescriptors.reserve(roverTextures.size());
+        for (std::size_t index = 0; index < roverTextures.size(); ++index) {
+            roverDescriptors.push_back(std::move(sets[index + 2]));
+            bindTexture(roverTextures[index], *roverDescriptors.back());
+        }
+    }
+
+    void createPipeline(vk::Format format) {
+        pipeline.clear();
+        hudPipeline.clear();
+        roverPipeline.clear();
+        const std::array attachments{
+            vk::AttachmentDescription{.format = format, .samples = vk::SampleCountFlagBits::e1,
+                .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+                .finalLayout = vk::ImageLayout::ePresentSrcKHR},
+            vk::AttachmentDescription{.format = depthFormat, .samples = vk::SampleCountFlagBits::e1,
+                .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eDontCare,
+                .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+                .finalLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal},
+        };
+        const vk::AttachmentReference color{.attachment = 0, .layout = vk::ImageLayout::eColorAttachmentOptimal};
+        const vk::AttachmentReference depth{.attachment = 1, .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal};
+        const vk::SubpassDescription subpass{.pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+            .colorAttachmentCount = 1, .pColorAttachments = &color, .pDepthStencilAttachment = &depth};
+        constexpr auto attachmentStages = vk::PipelineStageFlagBits::eColorAttachmentOutput
+                                        | vk::PipelineStageFlagBits::eEarlyFragmentTests
+                                        | vk::PipelineStageFlagBits::eLateFragmentTests;
+        const vk::SubpassDependency dependency{.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+            .srcStageMask = attachmentStages, .dstStageMask = attachmentStages,
+            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eDepthStencilAttachmentWrite};
+        renderPass = device.createRenderPass({.attachmentCount = static_cast<std::uint32_t>(attachments.size()),
+            .pAttachments = attachments.data(), .subpassCount = 1, .pSubpasses = &subpass,
+            .dependencyCount = 1, .pDependencies = &dependency});
+
+        const auto vertexShader = device.createShaderModule({.codeSize = sizeof(terrain_vert_spirv), .pCode = terrain_vert_spirv});
+        const auto fragmentShader = device.createShaderModule({.codeSize = sizeof(terrain_frag_spirv), .pCode = terrain_frag_spirv});
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex, .module = *vertexShader, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment, .module = *fragmentShader, .pName = "main"},
+        };
+        const vk::VertexInputBindingDescription binding{.binding = 0, .stride = sizeof(TerrainVertex)};
+        const std::array attributes{
+            vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32Sfloat,
+                .offset = offsetof(TerrainVertex, position)},
+            vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32Sfloat,
+                .offset = offsetof(TerrainVertex, normal)},
+            vk::VertexInputAttributeDescription{.location = 2, .format = vk::Format::eR32G32Sfloat,
+                .offset = offsetof(TerrainVertex, lighting)},
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{.vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size()),
+            .pVertexAttributeDescriptions = attributes.data()};
+        const vk::PipelineInputAssemblyStateCreateInfo assembly{.topology = vk::PrimitiveTopology::eTriangleList};
+        const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
+        const vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eBack, .frontFace = vk::FrontFace::eCounterClockwise, .lineWidth = 1.0f};
+        const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
+        const vk::PipelineDepthStencilStateCreateInfo depthTest{.depthTestEnable = true, .depthWriteEnable = true,
+            .depthCompareOp = vk::CompareOp::eLess};
+        const vk::PipelineColorBlendAttachmentState colorWrite{.colorWriteMask = vk::ColorComponentFlagBits::eR
+            | vk::ColorComponentFlagBits::eG | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+        const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &colorWrite};
+        const std::array states{vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+        const vk::PipelineDynamicStateCreateInfo dynamic{.dynamicStateCount = static_cast<std::uint32_t>(states.size()),
+            .pDynamicStates = states.data()};
+        const vk::GraphicsPipelineCreateInfo pipelineInfo{
+            .stageCount = static_cast<std::uint32_t>(stages.size()), .pStages = stages.data(),
+            .pVertexInputState = &vertexInput, .pInputAssemblyState = &assembly, .pViewportState = &viewport,
+            .pRasterizationState = &raster, .pMultisampleState = &samples, .pDepthStencilState = &depthTest,
+            .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = *layout, .renderPass = *renderPass,
+        };
+        pipeline = device.createGraphicsPipeline(nullptr, pipelineInfo);
+        createRoverPipeline(pipelineInfo);
+        createHudPipeline(pipelineInfo, colorWrite.colorWriteMask);
+        colorFormat = format;
+    }
+
+    void createRoverPipeline(vk::GraphicsPipelineCreateInfo info) {
+        const auto vertexShader = device.createShaderModule({.codeSize = sizeof(rover_vert_spirv), .pCode = rover_vert_spirv});
+        const auto fragmentShader = device.createShaderModule({.codeSize = sizeof(rover_frag_spirv), .pCode = rover_frag_spirv});
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex, .module = *vertexShader, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment, .module = *fragmentShader, .pName = "main"},
+        };
+        const vk::VertexInputBindingDescription binding{.binding = 0, .stride = sizeof(RoverVertex)};
+        const std::array attributes{
+            vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32B32Sfloat,
+                .offset = offsetof(RoverVertex, position)},
+            vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32B32Sfloat,
+                .offset = offsetof(RoverVertex, normal)},
+            vk::VertexInputAttributeDescription{.location = 2, .format = vk::Format::eR32G32Sfloat,
+                .offset = offsetof(RoverVertex, uv)},
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{.vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size()),
+            .pVertexAttributeDescriptions = attributes.data()};
+        auto raster = *info.pRasterizationState;
+        raster.cullMode = vk::CullModeFlagBits::eNone;
+        info.pStages = stages.data();
+        info.pVertexInputState = &vertexInput;
+        info.pRasterizationState = &raster;
+        info.layout = *roverLayout;
+        roverPipeline = device.createGraphicsPipeline(nullptr, info);
+    }
+
+    void createHudPipeline(vk::GraphicsPipelineCreateInfo info, vk::ColorComponentFlags writeMask) {
+        const auto vertexShader = device.createShaderModule({.codeSize = sizeof(hud_vert_spirv), .pCode = hud_vert_spirv});
+        const auto fragmentShader = device.createShaderModule({.codeSize = sizeof(hud_frag_spirv), .pCode = hud_frag_spirv});
+        const std::array stages{
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex, .module = *vertexShader, .pName = "main"},
+            vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment, .module = *fragmentShader, .pName = "main"},
+        };
+        const vk::VertexInputBindingDescription binding{.binding = 0, .stride = sizeof(hud::Vertex)};
+        const std::array attributes{
+            vk::VertexInputAttributeDescription{.location = 0, .format = vk::Format::eR32G32Sfloat,
+                .offset = offsetof(hud::Vertex, position)},
+            vk::VertexInputAttributeDescription{.location = 1, .format = vk::Format::eR32G32Sfloat,
+                .offset = offsetof(hud::Vertex, uv)},
+            vk::VertexInputAttributeDescription{.location = 2, .format = vk::Format::eR32G32B32A32Sfloat,
+                .offset = offsetof(hud::Vertex, tint)},
+        };
+        const vk::PipelineVertexInputStateCreateInfo vertexInput{.vertexBindingDescriptionCount = 1,
+            .pVertexBindingDescriptions = &binding, .vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size()),
+            .pVertexAttributeDescriptions = attributes.data()};
+        const vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill,
+            .cullMode = vk::CullModeFlagBits::eNone, .lineWidth = 1.0f};
+        const vk::PipelineDepthStencilStateCreateInfo noDepth{};
+        const vk::PipelineColorBlendAttachmentState colorWrite{.blendEnable = true,
+            .srcColorBlendFactor = vk::BlendFactor::eSrcAlpha, .dstColorBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha,
+            .colorBlendOp = vk::BlendOp::eAdd, .srcAlphaBlendFactor = vk::BlendFactor::eOne,
+            .dstAlphaBlendFactor = vk::BlendFactor::eOneMinusSrcAlpha, .alphaBlendOp = vk::BlendOp::eAdd, .colorWriteMask = writeMask};
+        const vk::PipelineColorBlendStateCreateInfo blend{.attachmentCount = 1, .pAttachments = &colorWrite};
+        info.pStages = stages.data();
+        info.pVertexInputState = &vertexInput;
+        info.pRasterizationState = &raster;
+        info.pDepthStencilState = &noDepth;
+        info.pColorBlendState = &blend;
+        info.layout = *hudLayout;
+        hudPipeline = device.createGraphicsPipeline(nullptr, info);
+    }
+
+    vk::raii::ImageView imageView(vk::Image image, vk::Format format, vk::ImageAspectFlagBits aspect) const {
+        return device.createImageView({.image = image, .viewType = vk::ImageViewType::e2D, .format = format,
+            .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1}});
+    }
+
+    void recreateSwapchain(vk::Extent2D requested) {
+        const auto caps = physical.getSurfaceCapabilitiesKHR(*surface);
+        const auto extent = caps.currentExtent.width != std::numeric_limits<std::uint32_t>::max()
+            ? caps.currentExtent
+            : vk::Extent2D{.width = std::clamp(requested.width, caps.minImageExtent.width, caps.maxImageExtent.width),
+                           .height = std::clamp(requested.height, caps.minImageExtent.height, caps.maxImageExtent.height)};
+        if (extent.width == 0 || extent.height == 0) {
+            return;
+        }
+        const auto formats = physical.getSurfaceFormatsKHR(*surface);
+        if (formats.empty()) {
+            throw std::runtime_error("Vulkan surface has no image formats");
+        }
+        auto format = formats.front();
+        for (const auto& candidate : formats) {
+            if (candidate.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear &&
+                (candidate.format == vk::Format::eB8G8R8A8Srgb || candidate.format == vk::Format::eR8G8B8A8Srgb)) {
+                format = candidate;
+                break;
+            }
+        }
+        if (format.format == vk::Format::eUndefined) {
+            format.format = vk::Format::eB8G8R8A8Srgb;
+        }
+        const std::array alphaModes{vk::CompositeAlphaFlagBitsKHR::eOpaque, vk::CompositeAlphaFlagBitsKHR::ePreMultiplied,
+            vk::CompositeAlphaFlagBitsKHR::ePostMultiplied, vk::CompositeAlphaFlagBitsKHR::eInherit};
+        const auto alpha = *std::ranges::find_if(alphaModes, [&](auto mode) {
+            return static_cast<bool>(caps.supportedCompositeAlpha & mode);
+        });
+        const std::uint32_t imageCount = caps.maxImageCount == 0
+            ? caps.minImageCount + 1 : std::min(caps.minImageCount + 1, caps.maxImageCount);
+        const std::array families{graphicsFamily, presentFamily};
+        const bool shared = graphicsFamily != presentFamily;
+
+        if (swapchain) {
+            device.waitIdle();
+        }
+        auto newHandle = device.createSwapchainKHR({
+            .surface = *surface, .minImageCount = imageCount, .imageFormat = format.format,
+            .imageColorSpace = format.colorSpace, .imageExtent = extent, .imageArrayLayers = 1,
+            .imageUsage = vk::ImageUsageFlagBits::eColorAttachment,
+            .imageSharingMode = shared ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
+            .queueFamilyIndexCount = shared ? 2u : 0u, .pQueueFamilyIndices = shared ? families.data() : nullptr,
+            .preTransform = caps.currentTransform, .compositeAlpha = alpha, .presentMode = vk::PresentModeKHR::eFifo,
+            .clipped = true, .oldSwapchain = swapchain ? *swapchain->handle : vk::SwapchainKHR{},
+        });
+        auto& next = swapchain.emplace();
+        next.handle = std::move(newHandle);
+        next.extent = extent;
+        if (colorFormat != format.format) {
+            createPipeline(format.format);
+        }
+
+        next.depthImage = device.createImage({
+            .imageType = vk::ImageType::e2D, .format = depthFormat,
+            .extent = {.width = extent.width, .height = extent.height, .depth = 1},
+            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal, .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment,
+        });
+        next.depthMemory = allocate(next.depthImage.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
+        next.depthImage.bindMemory(*next.depthMemory, 0);
+        next.depthView = imageView(*next.depthImage, depthFormat, vk::ImageAspectFlagBits::eDepth);
+        const auto images = next.handle.getImages();
+        next.images.reserve(images.size());
+        for (const auto image : images) {
+            auto view = imageView(image, format.format, vk::ImageAspectFlagBits::eColor);
+            const std::array views{*view, *next.depthView};
+            auto framebuffer = device.createFramebuffer({.renderPass = *renderPass,
+                .attachmentCount = static_cast<std::uint32_t>(views.size()), .pAttachments = views.data(),
+                .width = extent.width, .height = extent.height, .layers = 1});
+            next.images.push_back({std::move(view), std::move(framebuffer), device.createSemaphore({})});
+        }
+        framebufferSize = requested;
+    }
+
+    void record(const PresentImage& image, const RoverFrame& frame) {
+        const auto extent = swapchain->extent;
+        const std::array clear{
+            vk::ClearValue{vk::ClearColorValue(std::array{skyColor.r, skyColor.g, skyColor.b, skyColor.a})},
+            vk::ClearValue{vk::ClearDepthStencilValue{.depth = 1.0f}},
+        };
+        const vk::Rect2D area{.extent = extent};
+        const float width = static_cast<float>(extent.width);
+        const float height = static_cast<float>(extent.height);
+        const SceneParams scene{roverProjection({width, height}) * frame.view, glm::inverse(frame.view)[3],
+            glm::vec4(glm::normalize(Terrain::sunDirection), 1.0f / surfaceMaterial::tileMeters), skyColor};
+
+        command.reset();
+        command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+        command.beginRenderPass({.renderPass = *renderPass, .framebuffer = *image.framebuffer, .renderArea = area,
+            .clearValueCount = static_cast<std::uint32_t>(clear.size()), .pClearValues = clear.data()}, vk::SubpassContents::eInline);
+        command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+        command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
+        command.setScissor(0, area);
+        command.pushConstants<SceneParams>(*layout, sceneStages, 0, scene);
+        command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 0, *surfaceDescriptor, {});
+        command.bindVertexBuffers(0, *geometry.handle, vk::DeviceSize{0});
+        command.bindIndexBuffer(*geometry.handle, indexOffset, vk::IndexType::eUint16);
+        command.drawIndexed(indexCount, 1, 0, 0, 0);
+
+        command.bindPipeline(vk::PipelineBindPoint::eGraphics, *roverPipeline);
+        command.bindVertexBuffers(0, *roverGeometry.handle, vk::DeviceSize{0});
+        command.bindIndexBuffer(*roverGeometry.handle, roverIndexOffset, vk::IndexType::eUint32);
+        std::optional<std::uint32_t> activeTransform;
+        for (const auto& part : roverParts) {
+            if (part.transform != activeTransform) {
+                const auto& transform = part.transform == 0 ? frame.chassis : frame.wheelTransforms[part.transform - 1];
+                const auto worldToPart = glm::inverse(transform);
+                const RoverSceneParams roverScene{scene.viewProjection * transform, worldToPart * scene.eyePosition,
+                    worldToPart * glm::vec4(glm::vec3(scene.sunAndScale), 0.0f), worldToPart * frame.chassis[1]};
+                command.pushConstants<RoverSceneParams>(*roverLayout, sceneStages, 0, roverScene);
+                activeTransform = part.transform;
+            }
+            command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *roverLayout, 0, *roverDescriptors[part.texture], {});
+            command.pushConstants<glm::vec4>(*roverLayout, sceneStages, sizeof(RoverSceneParams), part.colorAndRoughness);
+            command.drawIndexed(part.indexCount, 1, part.firstIndex, 0, 0);
+        }
+
+        command.bindPipeline(vk::PipelineBindPoint::eGraphics, *hudPipeline);
+        command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *hudLayout, 0, *hudDescriptor, {});
+        command.bindVertexBuffers(0, *hudGeometry.handle, vk::DeviceSize{0});
+        command.draw(static_cast<std::uint32_t>(hudVertices.size()), 1, 0, 0);
+        command.endRenderPass();
+        command.end();
+    }
+
+    void countPresentedFrame(double frameTime) {
+        if (!fpsSampleStart) {
+            fpsSampleStart = frameTime;
+            return;
+        }
+        ++presentedFrames;
+        const double elapsed = frameTime - *fpsSampleStart;
+        if (elapsed >= 0.5) {
+            framesPerSecond = static_cast<float>(presentedFrames / elapsed);
+            fpsSampleStart = frameTime;
+            presentedFrames = 0;
+        }
+    }
+
+    void draw(const RoverFrame& frame, const hud::Controls& controls, double frameTime, vk::Extent2D size) {
+        if (size != framebufferSize) {
+            recreateSwapchain(size);
+            if (size != framebufferSize) {
+                return;
+            }
+        }
+        try {
+            if (device.waitForFences(*frameDone, true, noTimeout) != vk::Result::eSuccess) {
+                throw std::runtime_error("Vulkan frame fence wait timed out");
+            }
+            const auto extent = swapchain->extent;
+            hud::build(hudVertices, {static_cast<float>(extent.width), static_cast<float>(extent.height)}, frame.telemetry, framesPerSecond, controls);
+            if (hudVertices.size() > hudVertexCapacity) {
+                throw std::runtime_error("HUD vertex buffer capacity exceeded");
+            }
+            std::memcpy(hudMapped, hudVertices.data(), hudVertices.size() * sizeof(hud::Vertex));
+            const auto [acquire, imageIndex] = swapchain->handle.acquireNextImage(noTimeout, *acquired);
+            if (acquire != vk::Result::eSuccess && acquire != vk::Result::eSuboptimalKHR) {
+                throw std::runtime_error("Could not acquire a Vulkan swapchain image");
+            }
+            const auto& image = swapchain->images[imageIndex];
+            record(image, frame);
+            const vk::PipelineStageFlags waitStage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+            device.resetFences(*frameDone);
+            graphics.submit(vk::SubmitInfo{.waitSemaphoreCount = 1, .pWaitSemaphores = &*acquired,
+                .pWaitDstStageMask = &waitStage, .commandBufferCount = 1, .pCommandBuffers = &*command,
+                .signalSemaphoreCount = 1, .pSignalSemaphores = &*image.rendered}, *frameDone);
+            const auto result = present.presentKHR({.waitSemaphoreCount = 1, .pWaitSemaphores = &*image.rendered,
+                .swapchainCount = 1, .pSwapchains = &*swapchain->handle, .pImageIndices = &imageIndex});
+            countPresentedFrame(frameTime);
+            if (result == vk::Result::eSuboptimalKHR || acquire == vk::Result::eSuboptimalKHR) {
+                framebufferSize = vk::Extent2D{};
+            }
+        } catch (const vk::OutOfDateKHRError&) {
+            framebufferSize = vk::Extent2D{};
+        }
+    }
+};
+
+Renderer::Renderer(GLFWwindow* window, const Terrain& terrain, RoverModel model)
+    : impl_(std::make_unique<Impl>(window, terrain, model)) {}
+
+Renderer::~Renderer() = default;
+
+void Renderer::draw(const RoverFrame& frame, const hud::Controls& controls, double frameTime,
+                    std::uint32_t width, std::uint32_t height) {
+    if (width > 0 && height > 0) {
+        impl_->draw(frame, controls, frameTime, {.width = width, .height = height});
+    }
+}
