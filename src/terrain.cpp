@@ -135,6 +135,10 @@ Terrain::Terrain() {
 }
 
 float Terrain::heightAt(float worldX, float worldZ) const {
+    return sample(worldX, worldZ).height;
+}
+
+TerrainSample Terrain::sample(float worldX, float worldZ) const {
     const float gridX = std::clamp((worldX + halfSize) / step, 0.0f, static_cast<float>(gridSize - 1));
     const float gridZ = std::clamp((worldZ + halfSize) / step, 0.0f, static_cast<float>(gridSize - 1));
     const int column = std::min(static_cast<int>(gridX), gridSize - 2);
@@ -143,12 +147,19 @@ float Terrain::heightAt(float worldX, float worldZ) const {
     const float down = gridZ - static_cast<float>(row);
     const float topRight = vertices_[vertexIndex(column + 1, row)].position.y;
     const float bottomLeft = vertices_[vertexIndex(column, row + 1)].position.y;
+    TerrainSample result;
     if (across + down <= 1.0f) {
         const float topLeft = vertices_[vertexIndex(column, row)].position.y;
-        return (1.0f - across - down) * topLeft + across * topRight + down * bottomLeft;
+        result = {(1.0f - across - down) * topLeft + across * topRight + down * bottomLeft,
+                  {(topRight - topLeft) / step, (bottomLeft - topLeft) / step}};
+    } else {
+        const float bottomRight = vertices_[vertexIndex(column + 1, row + 1)].position.y;
+        result = {(across + down - 1.0f) * bottomRight + (1.0f - down) * topRight + (1.0f - across) * bottomLeft,
+                  {(bottomRight - bottomLeft) / step, (bottomRight - topRight) / step}};
     }
-    const float bottomRight = vertices_[vertexIndex(column + 1, row + 1)].position.y;
-    return (across + down - 1.0f) * bottomRight + (1.0f - down) * topRight + (1.0f - across) * bottomLeft;
+    if (std::abs(worldX) > halfSize) result.gradient.x = 0.0f;
+    if (std::abs(worldZ) > halfSize) result.gradient.y = 0.0f;
+    return result;
 }
 
 MarsCoordinates Terrain::toMarsCoordinates(glm::vec2 position) {
