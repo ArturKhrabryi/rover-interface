@@ -238,7 +238,9 @@ void handleClick(AppInput& input, Rover& rover, const Terrain& terrain, GLFWwind
     case hud::ControlHit::blocked: break;
     case hud::ControlHit::none:
         if (input.mode == DriveMode::point) {
-            const auto target = pickTerrain(terrain, rover.view(input.camera, extent.x / extent.y), extent, *cursor);
+            const float aspect = extent.x / extent.y;
+            const auto viewProjection = rover.projection(aspect) * rover.view(input.camera, aspect);
+            const auto target = pickTerrain(terrain, viewProjection, extent, *cursor);
             input.missedTerrain = !target;
             if (target) rover.start({.kind = OrderKind::point, .point = *target}, input.camera);
         }
@@ -277,7 +279,7 @@ void run() {
     }
 
     const Terrain terrain;
-    Rover rover(terrain, model.chassis, model.wheels, model.cameras);
+    Rover rover(terrain, settings.rover, model.chassis, model.wheels, model.cameras);
     Renderer renderer(window.get(), terrain, std::move(model));
     AppInput input(settings.console);
     connectInput(window.get(), input);

@@ -48,7 +48,7 @@ add_custom_command(
 )
 
 add_executable(mars src/main.cpp src/terrain.cpp src/renderer.cpp src/hud.cpp src/surface_material.cpp src/rover.cpp src/console.cpp
-    src/rover_model.cpp src/settings.cpp ${shader_headers} "${regolith_header}")
+    src/rover_physics.cpp src/rover_model.cpp src/settings.cpp ${shader_headers} "${regolith_header}")
 target_compile_features(mars PRIVATE cxx_std_20)
 set_target_properties(mars PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(mars PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

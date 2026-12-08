@@ -602,7 +602,7 @@ struct Renderer::Impl {
         const vk::Rect2D area{.extent = extent};
         const float width = static_cast<float>(extent.width);
         const float height = static_cast<float>(extent.height);
-        const SceneParams scene{roverProjection({width, height}) * frame.view, glm::inverse(frame.view)[3],
+        const SceneParams scene{frame.projection * frame.view, glm::inverse(frame.view)[3],
             glm::vec4(glm::normalize(Terrain::sunDirection), 1.0f / surfaceMaterial::tileMeters), skyColor};
 
         command.reset();

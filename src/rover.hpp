@@ -6,6 +6,8 @@
 #include <optional>
 #include <string_view>
 
+#include <glm/gtc/quaternion.hpp>
+#include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -50,7 +52,7 @@ struct RoverTelemetry {
 
 struct RoverChassis {
     glm::vec3 cameraMount;
-    // Axles ordered front to rear, with half the track width and local Z.
+    // Axles ordered front to rear, with half the track width and local Z. Wheel contacts lie at local Y = 0.
     std::array<glm::vec2, 3> axles;
 };
 
@@ -72,29 +74,46 @@ using RoverWheels = std::array<RoverWheel, roverWheelCount>;
 
 struct RoverFrame {
     glm::mat4 view;
+    glm::mat4 projection;
     glm::mat4 chassis;
     std::array<glm::mat4, roverWheelCount> wheelTransforms;
     RoverTelemetry telemetry;
 };
 
-glm::mat4 roverProjection(glm::vec2 extent);
-std::optional<glm::vec2> pickTerrain(const Terrain& terrain, const glm::mat4& view, glm::vec2 extent, glm::vec2 cursor);
+std::optional<glm::vec2> pickTerrain(const Terrain& terrain, const glm::mat4& viewProjection,
+                                    glm::vec2 extent, glm::vec2 cursor);
 
 class Rover {
 public:
-    Rover(const Terrain& terrain, RoverChassis chassis, std::optional<RoverWheels> wheels = std::nullopt,
+    Rover(const Terrain& terrain, const RoverSettings& settings, RoverChassis chassis,
+          std::optional<RoverWheels> wheels = std::nullopt,
           RoverCameraRig cameras = {});
 
     void start(RoverOrder order, RoverCamera camera = RoverCamera::mast);
     void look(RoverCamera camera, glm::vec2 mouseDelta);
+    glm::mat4 projection(float aspect) const;
     glm::mat4 view(RoverCamera camera = RoverCamera::mast, float aspect = 16.0f / 9.0f) const;
     RoverFrame update(DriveMode mode, RadioSticks radio, float seconds,
                       RoverCamera camera = RoverCamera::mast, float aspect = 16.0f / 9.0f);
 
 private:
-    struct GroundLoad {
-        float grade;
-        float resistance;
+    struct DriveInput {
+        float speed = 0.0f;
+        float curvature = 0.0f;
+        std::optional<float> pivotRate = std::nullopt;
+        float power = 1.0f;
+    };
+
+    struct WheelState {
+        float steering = 0.0f;
+        float rimSpeed = 0.0f;
+        float spin = 0.0f;
+    };
+
+    struct WheelContact {
+        glm::vec3 normal;
+        glm::vec3 arm;
+        float travel;
     };
 
     struct CameraLook {
@@ -103,37 +122,41 @@ private:
         glm::vec2 rate{0.0f};
     };
 
+    void initializePhysics();
+    float mapLimit() const;
+    void updatePhysics(DriveInput input, float seconds);
+    WheelContact wheelContact(std::size_t index, const glm::mat3& orientation) const;
+    glm::vec2 groundPosition() const;
+    float groundSpeed() const;
+    float yaw() const;
+    float yawRate() const;
     glm::mat4 chassisTransform() const;
     glm::mat4 cameraView(const glm::mat4& chassis, RoverCamera camera, float aspect) const;
     glm::mat4 debugView(const glm::mat4& chassis, glm::vec2 angles, float aspect) const;
-    void updateWheelSpin(glm::vec2 previousPosition, float previousYaw);
     std::array<glm::mat4, roverWheelCount> wheelTransforms(const glm::mat4& chassis) const;
-    void updateManual(RadioSticks radio, float seconds);
-    void updateAutomatic(float seconds, bool mastActive);
+    DriveInput manualInput(RadioSticks radio) const;
+    DriveInput automaticInput();
     void updateLook(RoverCamera camera, RadioSticks radio, float previousYaw, float seconds);
-    GroundLoad groundLoad() const;
-    float accelerate(GroundLoad load, float throttle, float brake, float seconds);
-    float steer(float targetRate, float seconds);
-    void advance(float travel, float heading, float seconds);
     void begin(RoverOrder order);
     void beginDrive(float distance);
 
     const Terrain& terrain_;
+    const RoverSettings settings_;
     const RoverChassis chassis_;
-    const std::optional<RoverWheels> wheels_;
+    const RoverWheels wheels_;
     const RoverCameraRig cameras_;
-    std::array<float, roverWheelCount> wheelSpin_{};
+    std::array<WheelState, roverWheelCount> wheelStates_{};
     std::array<CameraLook, roverCameraNames.size()> cameraLooks_;
-    glm::vec2 position_;
-    float spawnHeight_;
-    float yaw_ = 0.0f;
+    glm::vec3 centerOfMass_;
+    glm::vec3 position_{0.0f};
+    glm::vec3 velocity_{0.0f};
+    glm::vec3 angularMomentum_{0.0f};
+    glm::quat orientation_{1.0f, 0.0f, 0.0f, 0.0f};
+    float spawnHeight_ = 0.0f;
     bool alignViewWithRoute_ = false;
-    float speed_ = 0.0f;
-    float turnRate_ = 0.0f;
     RoverMotion motion_ = RoverMotion::idle;
     std::optional<RoverOrder> pending_;
     std::optional<glm::vec2> destination_;
+    std::optional<glm::vec2> moveAxis_;
     float remainingTurn_ = 0.0f;
-    float remainingDistance_ = 0.0f;
-    float driveSign_ = 1.0f;
 };
