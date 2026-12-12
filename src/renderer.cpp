@@ -42,6 +42,23 @@ struct Buffer {
     vk::raii::Buffer handle{nullptr};
 };
 
+class MappedMemory {
+public:
+    MappedMemory(const vk::raii::DeviceMemory& memory, vk::DeviceSize size)
+        : memory_(memory), data_(static_cast<std::byte*>(memory.mapMemory(0, size))) {}
+
+    ~MappedMemory() { memory_.unmapMemory(); }
+
+    MappedMemory(const MappedMemory&) = delete;
+    MappedMemory& operator=(const MappedMemory&) = delete;
+
+    std::byte* data() const { return data_; }
+
+private:
+    const vk::raii::DeviceMemory& memory_;
+    std::byte* data_;
+};
+
 struct Texture {
     vk::raii::DeviceMemory memory{nullptr};
     vk::raii::Image image{nullptr};
@@ -106,7 +123,7 @@ struct Renderer::Impl {
     vk::raii::Semaphore acquired{nullptr};
 
     Buffer hudGeometry;
-    void* hudMapped = nullptr;
+    std::optional<MappedMemory> hudMapped;
     std::vector<hud::Vertex> hudVertices;
     std::optional<double> fpsSampleStart;
     std::uint32_t presentedFrames = 0;
@@ -139,11 +156,14 @@ struct Renderer::Impl {
             throw std::runtime_error("GLFW could not find a Vulkan loader with window surface support");
         }
         const vk::ApplicationInfo application{.pApplicationName = "Mars Surface", .apiVersion = VK_API_VERSION_1_0};
-        instance = vk::raii::Instance(context, {
+        // Keep ownership while Vulkan-Hpp allocates the RAII dispatcher.
+        auto nativeInstance = vk::createInstanceUnique({
             .pApplicationInfo = &application,
             .enabledExtensionCount = extensionCount,
             .ppEnabledExtensionNames = extensions,
         });
+        instance = vk::raii::Instance(context, static_cast<VkInstance>(*nativeInstance));
+        static_cast<void>(nativeInstance.release());
         VkSurfaceKHR nativeSurface = VK_NULL_HANDLE;
         if (glfwCreateWindowSurface(static_cast<VkInstance>(*instance), window, nullptr, &nativeSurface) != VK_SUCCESS) {
             throw std::runtime_error("Could not create the Vulkan window surface");
@@ -156,12 +176,14 @@ struct Renderer::Impl {
             vk::DeviceQueueCreateInfo{.queueFamilyIndex = graphicsFamily, .queueCount = 1, .pQueuePriorities = &priority},
             vk::DeviceQueueCreateInfo{.queueFamilyIndex = presentFamily, .queueCount = 1, .pQueuePriorities = &priority},
         };
-        device = vk::raii::Device(physical, {
+        auto nativeDevice = (*physical).createDeviceUnique({
             .queueCreateInfoCount = graphicsFamily == presentFamily ? 1u : 2u,
             .pQueueCreateInfos = queues.data(),
             .enabledExtensionCount = 1,
             .ppEnabledExtensionNames = &swapchainExtension,
         });
+        device = vk::raii::Device(physical, static_cast<VkDevice>(*nativeDevice));
+        static_cast<void>(nativeDevice.release());
         graphics = device.getQueue(graphicsFamily, 0);
         present = device.getQueue(presentFamily, 0);
 
@@ -189,12 +211,11 @@ struct Renderer::Impl {
         hudVertices.reserve(hudVertexCapacity);
         constexpr auto bufferSize = hudVertexCapacity * sizeof(hud::Vertex);
         hudGeometry = createBuffer(bufferSize, vk::BufferUsageFlagBits::eVertexBuffer, hostMemory);
-        hudMapped = hudGeometry.memory.mapMemory(0, bufferSize);
+        hudMapped.emplace(hudGeometry.memory, bufferSize);
     }
 
     ~Impl() {
         device.getDispatcher()->vkDeviceWaitIdle(static_cast<VkDevice>(*device));
-        hudGeometry.memory.unmapMemory();
     }
 
     void selectDevice() {
@@ -265,10 +286,11 @@ struct Renderer::Impl {
         const auto staging = createBuffer(size, vk::BufferUsageFlagBits::eTransferSrc, hostMemory);
         auto buffer = createBuffer(size, vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eVertexBuffer
                                           | vk::BufferUsageFlagBits::eIndexBuffer, vk::MemoryPropertyFlagBits::eDeviceLocal);
-        auto* mapped = static_cast<std::byte*>(staging.memory.mapMemory(0, size));
-        std::memcpy(mapped, vertices.data(), vertices.size());
-        std::memcpy(mapped + vertices.size(), indices.data(), indices.size());
-        staging.memory.unmapMemory();
+        {
+            const MappedMemory mapped(staging.memory, size);
+            std::memcpy(mapped.data(), vertices.data(), vertices.size());
+            std::memcpy(mapped.data() + vertices.size(), indices.data(), indices.size());
+        }
 
         command.reset();
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -288,8 +310,10 @@ struct Renderer::Impl {
     Texture uploadTexture(std::span<const std::uint8_t> pixels, vk::Extent3D extent, vk::Format format,
                           std::uint32_t mipLevels, vk::SamplerAddressMode addressMode) {
         const auto staging = createBuffer(pixels.size(), vk::BufferUsageFlagBits::eTransferSrc, hostMemory);
-        std::memcpy(staging.memory.mapMemory(0, pixels.size()), pixels.data(), pixels.size());
-        staging.memory.unmapMemory();
+        {
+            const MappedMemory mapped(staging.memory, pixels.size());
+            std::memcpy(mapped.data(), pixels.data(), pixels.size());
+        }
 
         Texture texture;
         texture.image = device.createImage({.imageType = vk::ImageType::e2D, .format = format, .extent = extent,
@@ -674,7 +698,7 @@ struct Renderer::Impl {
             if (hudVertices.size() > hudVertexCapacity) {
                 throw std::runtime_error("HUD vertex buffer capacity exceeded");
             }
-            std::memcpy(hudMapped, hudVertices.data(), hudVertices.size() * sizeof(hud::Vertex));
+            std::memcpy(hudMapped->data(), hudVertices.data(), hudVertices.size() * sizeof(hud::Vertex));
             const auto [acquire, imageIndex] = swapchain->handle.acquireNextImage(noTimeout, *acquired);
             if (acquire != vk::Result::eSuccess && acquire != vk::Result::eSuboptimalKHR) {
                 throw std::runtime_error("Could not acquire a Vulkan swapchain image");

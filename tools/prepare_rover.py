@@ -237,9 +237,9 @@ def bake(source_path, target_path):
         first_index += packed.size
 
     # ROVER003 adds the front/rear mounts and model bounds after the wheel records.
-    with tempfile.NamedTemporaryFile(dir=target_path.parent, delete=False) as output:
-        temp_path = Path(output.name)
-        try:
+    with tempfile.TemporaryDirectory(dir=target_path.parent) as temp_dir:
+        temp_path = Path(temp_dir) / target_path.name
+        with temp_path.open("wb") as output:
             output.write(struct.pack("<8s4I9f", b"ROVER003", len(vertices), first_index,
                                      len(draws), len(textures), *eye, *axles.ravel()))
             output.write(wheels.astype("<f4").tobytes())
@@ -250,11 +250,8 @@ def bake(source_path, target_path):
             output.writelines(draws)
             for image in textures:
                 write_texture(output, image)
-            output.close()
-            temp_path.chmod(source_path.stat().st_mode & 0o666)
-            temp_path.replace(target_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
+        temp_path.chmod(source_path.stat().st_mode & 0o666)
+        temp_path.replace(target_path)
     print(f"{target_path}: {len(vertices)} vertices, {first_index // 3} triangles, "
           f"{len(wheels)} wheels, {len(draws)} draw ranges and {len(textures)} textures")
 
