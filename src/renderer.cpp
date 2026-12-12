@@ -198,9 +198,6 @@ struct Renderer::Impl {
     Buffer hudGeometry;
     std::optional<MappedMemory> hudMapped;
     std::vector<hud::Vertex> hudVertices;
-    std::optional<double> fpsSampleStart;
-    std::uint32_t presentedFrames = 0;
-    float framesPerSecond = 0.0f;
     Texture surfaceMap;
     Texture hudAtlas;
     std::vector<Texture> roverTextures;
@@ -807,21 +804,7 @@ struct Renderer::Impl {
         command.end();
     }
 
-    void countPresentedFrame(double frameTime) {
-        if (!fpsSampleStart) {
-            fpsSampleStart = frameTime;
-            return;
-        }
-        ++presentedFrames;
-        const double elapsed = frameTime - *fpsSampleStart;
-        if (elapsed >= 0.5) {
-            framesPerSecond = static_cast<float>(presentedFrames / elapsed);
-            fpsSampleStart = frameTime;
-            presentedFrames = 0;
-        }
-    }
-
-    void draw(const RoverFrame& frame, const hud::Controls& controls, double frameTime, vk::Extent2D size) {
+    void draw(const RoverFrame& frame, const hud::Controls& controls, vk::Extent2D size) {
         if (size != framebufferSize) {
             recreateSwapchain(size);
             if (size != framebufferSize) {
@@ -833,7 +816,8 @@ struct Renderer::Impl {
                 throw std::runtime_error("Vulkan frame fence wait timed out");
             }
             const auto extent = swapchain->extent;
-            hud::build(hudVertices, {static_cast<float>(extent.width), static_cast<float>(extent.height)}, frame.telemetry, framesPerSecond, controls);
+            hud::build(hudVertices, {static_cast<float>(extent.width), static_cast<float>(extent.height)},
+                       frame.telemetry, controls);
             if (hudVertices.size() > hudVertexCapacity) {
                 throw std::runtime_error("HUD vertex buffer capacity exceeded");
             }
@@ -851,7 +835,6 @@ struct Renderer::Impl {
                 .signalSemaphoreCount = 1, .pSignalSemaphores = &*image.rendered}, *frameDone);
             const auto result = present.presentKHR({.waitSemaphoreCount = 1, .pWaitSemaphores = &*image.rendered,
                 .swapchainCount = 1, .pSwapchains = &*swapchain->handle, .pImageIndices = &imageIndex});
-            countPresentedFrame(frameTime);
             if (result == vk::Result::eSuboptimalKHR || acquire == vk::Result::eSuboptimalKHR) {
                 framebufferSize = vk::Extent2D{};
             }
@@ -866,9 +849,8 @@ Renderer::Renderer(GLFWwindow* window, const Terrain& terrain, RoverModel model)
 
 Renderer::~Renderer() = default;
 
-void Renderer::draw(const RoverFrame& frame, const hud::Controls& controls, double frameTime,
-                    std::uint32_t width, std::uint32_t height) {
+void Renderer::draw(const RoverFrame& frame, const hud::Controls& controls, std::uint32_t width, std::uint32_t height) {
     if (width > 0 && height > 0) {
-        impl_->draw(frame, controls, frameTime, {.width = width, .height = height});
+        impl_->draw(frame, controls, {.width = width, .height = height});
     }
 }

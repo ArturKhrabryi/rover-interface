@@ -34,6 +34,5 @@ struct Controls {
 std::vector<std::uint8_t> buildAtlas(const Terrain& terrain);
 ControlHit hitTest(glm::vec2 framebuffer, glm::vec2 cursor, DriveMode mode, bool consoleOpen);
 std::optional<glm::vec2> mapPoint(glm::vec2 framebuffer, glm::vec2 cursor);
-void build(std::vector<Vertex>& vertices, glm::vec2 framebuffer, const RoverTelemetry& telemetry, float framesPerSecond,
-           const Controls& controls);
+void build(std::vector<Vertex>& vertices, glm::vec2 framebuffer, const RoverTelemetry& telemetry, const Controls& controls);
 }

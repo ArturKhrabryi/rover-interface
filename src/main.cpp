@@ -342,7 +342,7 @@ void run() {
             .missedTerrain = input.missedTerrain,
             .hoveredMapPoint = focused && !capture ? hoveredMapPoint(window.get(), extent) : std::nullopt,
         };
-        renderer.draw(frame, controls, now, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+        renderer.draw(frame, controls, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
     }
 }
 }

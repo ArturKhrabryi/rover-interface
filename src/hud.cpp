@@ -87,7 +87,6 @@ constexpr float labelWidth(std::string_view label, float scale) {
 
 Rect telemetryBox() { return {margin, margin, 168.0f, 48.0f}; }
 Rect headingBox(glm::vec2 extent) { return {extent.x * 0.5f - 144.0f, margin, 288.0f, 51.0f}; }
-Rect fpsBox(glm::vec2 extent) { return {extent.x - margin - 82.0f, margin, 82.0f, 22.0f}; }
 Rect mapBox(glm::vec2 extent) {
     constexpr float mapSide = 168.0f;
     return {extent.x - margin - mapSide, extent.y - margin - mapSide, mapSide, mapSide};
@@ -198,17 +197,6 @@ void drawTelemetry(Canvas& canvas, const RoverTelemetry& telemetry) {
 }
 
 int wrapDegrees(int degrees) { return (degrees % 360 + 360) % 360; }
-
-void drawFrameRate(Canvas& canvas, float framesPerSecond) {
-    const Rect box = fpsBox(canvas.extent);
-    canvas.overlayLabel("FPS", box.left + 7.0f, box.top + 7.0f, 1.2f, muted);
-    char rate[12] = "--";
-    if (framesPerSecond > 0.0f) {
-        std::snprintf(rate, sizeof(rate), "%.1f", framesPerSecond);
-    }
-    constexpr float rateScale = 1.5f;
-    canvas.overlayLabel(rate, box.left + 56.0f - labelWidth(rate, rateScale) * 0.5f, box.top + 6.0f, rateScale, text);
-}
 
 void drawHeading(Canvas& canvas, const RoverTelemetry& telemetry) {
     constexpr std::array directions{"N", "E", "S", "W"};
@@ -400,8 +388,7 @@ hud::ControlHit hud::hitTest(glm::vec2 framebuffer, glm::vec2 cursor, DriveMode 
     }
     if ((consoleOpen && contains(consoleBox(extent), point)) || contains(telemetryBox(), point) ||
         contains(mapBox(extent), point) || contains(coordinateBox(mapBox(extent)), point) ||
-        contains(fpsBox(extent), point) || contains(headingBox(extent), point) ||
-        contains(statusBox(extent), point)) {
+        contains(headingBox(extent), point) || contains(statusBox(extent), point)) {
         return ControlHit::blocked;
     }
     return ControlHit::none;
@@ -418,13 +405,12 @@ std::optional<glm::vec2> hud::mapPoint(glm::vec2 framebuffer, glm::vec2 cursor) 
     return (2.0f * uv - 1.0f) * Terrain::halfSize;
 }
 
-void hud::build(std::vector<Vertex>& vertices, glm::vec2 framebuffer, const RoverTelemetry& telemetry, float framesPerSecond,
+void hud::build(std::vector<Vertex>& vertices, glm::vec2 framebuffer, const RoverTelemetry& telemetry,
                 const Controls& controls) {
     vertices.clear();
     Canvas canvas{vertices, framebuffer / canvasScale(framebuffer)};
     drawTelemetry(canvas, telemetry);
     drawHeading(canvas, telemetry);
-    drawFrameRate(canvas, framesPerSecond);
     drawMap(canvas, telemetry, controls.hoveredMapPoint);
     drawControls(canvas, telemetry, controls);
 }

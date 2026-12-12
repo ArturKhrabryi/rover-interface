@@ -14,8 +14,7 @@ public:
     Renderer(GLFWwindow* window, const Terrain& terrain, RoverModel model);
     ~Renderer();
 
-    void draw(const RoverFrame& frame, const hud::Controls& controls, double frameTime,
-              std::uint32_t width, std::uint32_t height);
+    void draw(const RoverFrame& frame, const hud::Controls& controls, std::uint32_t width, std::uint32_t height);
 
 private:
     struct Impl;
