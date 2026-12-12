@@ -129,6 +129,18 @@ float Rover::yawRate() const {
     return -(inverseInertia(glm::mat3_cast(orientation_), settings_.physics) * angularMomentum_).y;
 }
 
+Rover::WheelDrive Rover::wheelDrive(std::size_t index, float curvature, bool pivot) const {
+    const auto& hub = wheels_[index].center;
+    const float axleOffset = hub.z - 0.5f * (wheels_[2].center.z + wheels_[3].center.z);
+    // Each wheel follows its own tangent around the common instantaneous turning centre.
+    const glm::vec2 tangent = pivot ? glm::vec2{-axleOffset, -hub.x}
+                                    : glm::vec2{-curvature * axleOffset, 1.0f - curvature * hub.x};
+    const bool middleWheel = index == 2 || index == 3;
+    const float steering = middleWheel ? 0.0f
+        : std::atan2(tangent.x * std::copysign(1.0f, tangent.y), std::abs(tangent.y));
+    return {tangent, steering};
+}
+
 Rover::WheelContact Rover::wheelContact(std::size_t index, const glm::mat3& orientation, const glm::mat4& hub) const {
     const auto& physics = settings_.physics;
     const auto& wheel = wheels_[index];
@@ -259,18 +271,11 @@ void Rover::updatePhysics(DriveInput input, float seconds) {
         contact.impulse = next;
     };
 
-    // Each wheel follows its own tangent around the common instantaneous turning centre.
-    const float middleZ = 0.5f * (wheels_[2].center.z + wheels_[3].center.z);
     std::array<glm::vec2, roverWheelCount> tangents;
     bool steeringAligned = true;
     for (std::size_t index = 0; index < wheels_.size(); ++index) {
-        const auto& hub = wheels_[index].center;
-        const float axleOffset = hub.z - middleZ;
-        auto& tangent = tangents[index];
-        tangent = input.pivotRate ? glm::vec2{-axleOffset, -hub.x}
-                                  : glm::vec2{-input.curvature * axleOffset, 1.0f - input.curvature * hub.x};
-        const bool middleWheel = index == 2 || index == 3;
-        const float desired = middleWheel ? 0.0f : std::atan2(tangent.x * std::copysign(1.0f, tangent.y), std::abs(tangent.y));
+        const auto [tangent, desired] = wheelDrive(index, input.curvature, input.pivotRate.has_value());
+        tangents[index] = tangent;
         auto& steering = wheelStates_[index].steering;
         const float turnStep = drive.steeringRate * seconds;
         steering += std::clamp(desired - steering, -turnStep, turnStep);

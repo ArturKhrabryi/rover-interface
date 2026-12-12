@@ -5,6 +5,7 @@
 #include <array>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include <glm/gtc/quaternion.hpp>
 #include <glm/mat3x3.hpp>
@@ -121,6 +122,50 @@ private:
         float spin = 0.0f;
     };
 
+    struct WheelDrive {
+        glm::vec2 tangent;
+        float steering;
+    };
+
+    struct PointLeg {
+        glm::vec2 origin{0.0f};
+        float heading = 0.0f;
+        float length = 0.0f;
+        float curvature = 0.0f;
+        bool brakeForTurn = false;
+
+        float headingAt(float distance) const { return heading + curvature * distance; }
+        float distanceToHeading(float target) const;
+        glm::vec2 positionAt(float distance) const;
+        float project(glm::vec2 position, float previousDistance) const;
+        float furthestAlong(glm::vec2 start, float direction) const;
+        bool fitsMap(float limit) const;
+    };
+
+    enum class PointManeuver { straight, leftArc, rightArc, pivot, count };
+
+    struct PointRoute {
+        struct SpeedSample {
+            float distance;
+            float speed;
+            float acceleration;
+            float deceleration;
+        };
+
+        std::array<PointLeg, 3> legs{};
+        std::size_t legCount = 0;
+        std::vector<SpeedSample> speeds;
+        float seconds = 0.0f;
+        PointManeuver maneuver = PointManeuver::straight;
+    };
+
+    struct PointBraking {
+        float distance = 0.0f;
+        float seconds = 0.0f;
+    };
+
+    enum class PointAction { plan, drive, pivot, brakeForPlan };
+
     struct WheelContact {
         glm::vec3 normal;
         glm::vec3 arm;
@@ -141,6 +186,7 @@ private:
     void initializePhysics();
     float mapLimit() const;
     void updatePhysics(DriveInput input, float seconds);
+    WheelDrive wheelDrive(std::size_t index, float curvature, bool pivot) const;
     WheelContact wheelContact(std::size_t index, const glm::mat3& orientation, const glm::mat4& hub) const;
     RunningGearPose runningGearPose(const glm::mat3& orientation) const;
     glm::vec2 groundPosition() const;
@@ -152,7 +198,23 @@ private:
     glm::mat4 debugView(const glm::mat4& chassis, glm::vec2 angles, float aspect) const;
     void setRunningGearTransforms(RoverFrame& frame) const;
     DriveInput manualInput(RadioSticks radio) const;
-    DriveInput automaticInput();
+    DriveInput automaticInput(float seconds);
+    DriveInput pointInput(float seconds, bool stopped, float turnSpeed);
+    std::optional<PointRoute> planPointRoute() const;
+    std::optional<PointRoute> planPointPivot() const;
+    bool profilePointRoute(PointRoute& route, float speed) const;
+    std::optional<PointBraking> estimatePointBraking(const PointLeg& approach, float speed, std::optional<float> curvature) const;
+    bool advancePointRoute(float seconds);
+    DriveInput followPointRoute() const;
+    void usePointRoute(PointRoute route);
+    float wheelSpeedLimit(float curvature, bool pivot = false) const;
+    float steeringTime(float curvature, bool pivot = false) const;
+    float pointDeceleration() const;
+    float pointMaxCurvature() const;
+    float terrainSpeedLimit(float slopeSquared) const;
+    PointRoute::SpeedSample pointSpeedSample(const PointLeg& leg, float along, float routeDistance, float wheelLimit) const;
+    float pointPivotTolerance(float distance) const;
+    void finishDrive();
     void updateLook(RoverCamera camera, RadioSticks radio, float previousYaw, float seconds);
     void begin(RoverOrder order);
     void beginDrive(float distance);
@@ -177,4 +239,15 @@ private:
     std::optional<glm::vec2> destination_;
     std::optional<glm::vec2> moveAxis_;
     float remainingTurn_ = 0.0f;
+    PointRoute pointRoute_;
+    PointAction pointAction_ = PointAction::plan;
+    std::size_t pointLeg_ = 0;
+    float pointLegStart_ = 0.0f;
+    float pointProgress_ = 0.0f;
+    float pointProgressCheckpoint_ = 0.0f;
+    float pointStallSeconds_ = 0.0f;
+    float pointSecondsLeft_ = 0.0f;
+    int pointReplans_ = 0;
+    glm::vec2 pointFailurePosition_{0.0f};
+    std::array<bool, static_cast<std::size_t>(PointManeuver::count)> pointFailures_{};
 };
