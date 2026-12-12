@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 
+#include <glm/common.hpp>
 #include <glm/ext/matrix_transform.hpp>
 #include <glm/geometric.hpp>
 #include <glm/matrix.hpp>
@@ -12,7 +14,15 @@
 namespace {
 constexpr glm::vec3 up{0.0f, 1.0f, 0.0f};
 constexpr glm::vec3 forward{0.0f, 0.0f, -1.0f};
+constexpr glm::vec3 across{1.0f, 0.0f, 0.0f};
 constexpr float fullCircle = 2.0f * std::numbers::pi_v<float>;
+constexpr float rockerAngleLimit = 0.35f;
+constexpr float bogieAngleLimit = 0.45f;
+// Stiffness is normalized by chassis mass. With six loaded wheels on Mars, the static deflection is about 9 mm.
+constexpr float contactStiffness = 70.0f;
+constexpr float contactDampingRatio = 0.85f;
+constexpr float softContactLimit = 0.02f;
+constexpr float hardContactDepth = 0.04f;
 
 glm::vec3 surfaceNormal(TerrainSample sample) {
     return glm::normalize(glm::vec3{-sample.gradient.x, 1.0f, -sample.gradient.y});
@@ -32,6 +42,25 @@ glm::mat3 inverseInertia(const glm::mat3& orientation, const PhysicsSettings& ph
 
 float separationSpeed(float penetration, float seconds, const PhysicsSettings& physics) {
     return std::min(penetration * physics.contactCorrectionFraction / seconds, physics.maxSeparationSpeed);
+}
+
+glm::mat4 turnAbout(glm::vec3 pivot, float angle, glm::vec3 axis) {
+    auto turn = glm::rotate(glm::mat4{1.0f}, angle, axis);
+    turn[3] = {pivot - glm::mat3(turn) * pivot, 1.0f};
+    return turn;
+}
+
+float linkageAngle(glm::vec3 span, float heightChange, float angleLimit) {
+    const float lever = -span.z;
+    const float length = std::hypot(span.y, lever);
+    if (length < 0.00001f) return 0.0f;
+    const float neutral = std::atan2(span.y, lever);
+    const float target = std::asin(std::clamp((span.y + heightChange) / length, -1.0f, 1.0f));
+    return std::clamp(target - neutral, -angleLimit, angleLimit);
+}
+
+float heightChange(glm::vec3 lever, float angle) {
+    return lever.y * (std::cos(angle) - 1.0f) - lever.z * std::sin(angle);
 }
 
 struct NormalConstraint {
@@ -72,14 +101,18 @@ void Rover::initializePhysics() {
     const glm::mat3 basis{glm::cross(nose, normal), normal, -nose};
     orientation_ = glm::normalize(glm::quat_cast(basis));
 
-    // Start near the spring equilibrium at the normal ride height.
+    // Start near the normal ride height, with the highest contact supporting a rigid linkage.
+    const auto pose = runningGearPose(basis);
     float supportHeight = 0.0f;
+    float highestContact = std::numeric_limits<float>::lowest();
     for (std::size_t index = 0; index < wheels_.size(); ++index) {
-        const auto contact = wheelContact(index, basis);
-        supportHeight += contact.travel * glm::dot(contact.normal, basis[1]) / contact.normal.y;
+        const auto contact = wheelContact(index, basis, pose.hubs[index]);
+        const float height = contact.travel * glm::dot(contact.normal, basis[1]) / contact.normal.y;
+        supportHeight += height;
+        highestContact = std::max(highestContact, height);
     }
-    position_.y = supportHeight / static_cast<float>(wheels_.size())
-                + settings_.physics.suspensionDroop * (1.0f - normal.y) / normal.y;
+    position_.y = suspension_ ? highestContact : supportHeight / static_cast<float>(wheels_.size())
+                    + settings_.physics.suspensionDroop * (1.0f - normal.y) / normal.y;
     spawnHeight_ = chassisTransform()[3].y;
 }
 
@@ -96,25 +129,103 @@ float Rover::yawRate() const {
     return -(inverseInertia(glm::mat3_cast(orientation_), settings_.physics) * angularMomentum_).y;
 }
 
-Rover::WheelContact Rover::wheelContact(std::size_t index, const glm::mat3& orientation) const {
+Rover::WheelContact Rover::wheelContact(std::size_t index, const glm::mat3& orientation, const glm::mat4& hub) const {
     const auto& physics = settings_.physics;
     const auto& wheel = wheels_[index];
-    const auto mount = orientation * (wheel.center - centerOfMass_);
-    const auto hub = position_ + mount;
-    const auto surface = terrain_.sample(hub.x, hub.z);
+    const auto mount = orientation * (glm::vec3(hub[3]) - centerOfMass_);
+    const auto center = position_ + mount;
+    const auto surface = terrain_.sample(center.x, center.z);
     const auto normal = surfaceNormal(surface);
     const auto suspensionAxis = orientation[1];
     const float alignment = glm::dot(normal, suspensionAxis);
     if (alignment <= physics.minimumContactAlignment) return {normal, mount, -physics.suspensionDroop};
 
-    const float steering = wheelStates_[index].steering;
-    const auto axle = orientation * glm::vec3(std::cos(steering), 0.0f, std::sin(steering));
+    const auto axle = orientation * glm::vec3(hub[0]);
     const auto radial = normal - axle * glm::dot(normal, axle);
     const float radialLength = glm::length(radial);
-    const float distance = (hub.y - surface.height) * normal.y;
+    if (radialLength < 0.0001f) return {normal, mount, -physics.suspensionDroop};
+    const float distance = (center.y - surface.height) * normal.y;
     const float travel = (wheel.radius * radialLength - distance) / alignment;
-    const auto arm = mount + suspensionAxis * suspensionTravel(travel, physics) - radial * (wheel.radius / radialLength);
+    const float offset = suspension_ ? 0.0f : suspensionTravel(travel, physics);
+    const auto arm = mount + suspensionAxis * offset - radial * (wheel.radius / radialLength);
     return {normal, arm, travel};
+}
+
+Rover::RunningGearPose Rover::runningGearPose(const glm::mat3& orientation) const {
+    RunningGearPose pose;
+    const glm::mat4 identity{1.0f};
+    pose.links.fill(identity);
+    for (std::size_t index = 0; index < wheels_.size(); ++index) {
+        const auto center = wheels_[index].center;
+        const float angle = -wheelStates_[index].steering;
+        const bool middle = index / roverSideCount == 1;
+        if (suspension_ && !middle) {
+            const auto knuckle = index < roverSideCount ? index : index - roverSideCount;
+            auto& turn = pose.links[2 * roverSideCount + knuckle];
+            turn = turnAbout(suspension_->steeringPivots[knuckle], angle, up);
+            pose.hubs[index] = glm::translate(turn, center);
+        } else {
+            pose.hubs[index] = glm::rotate(glm::translate(identity, center), angle, up);
+        }
+    }
+    if (!suspension_) return pose;
+
+    const auto& physics = settings_.physics;
+    std::array<float, roverWheelCount> travel;
+    for (std::size_t index = 0; index < wheels_.size(); ++index) {
+        travel[index] = suspensionTravel(wheelContact(index, orientation, pose.hubs[index]).travel, physics);
+    }
+
+    // Fit the middle-to-rear height difference first. The rocker then aims the front hub
+    // relative to the pair, leaving common vertical motion to the chassis contact solve.
+    for (std::size_t side = 0; side < roverSideCount; ++side) {
+        const auto middle = roverSideCount + side;
+        const auto rear = 2 * roverSideCount + side;
+        const glm::vec3 frontCenter(pose.hubs[side][3]);
+        const glm::vec3 middleCenter(pose.hubs[middle][3]);
+        const glm::vec3 rearCenter(pose.hubs[rear][3]);
+        const auto rockerPivot = suspension_->rockerPivots[side];
+        const auto bogiePivot = suspension_->bogiePivots[side];
+        const auto pairCenter = (middleCenter + rearCenter) * 0.5f - bogiePivot;
+        float bogieAngle = linkageAngle(middleCenter - rearCenter, travel[middle] - travel[rear], bogieAngleLimit);
+        const float difference = travel[side] - 0.5f * (travel[middle] + travel[rear]) + heightChange(pairCenter, bogieAngle);
+        float rockerAngle = linkageAngle(frontCenter - bogiePivot, difference, rockerAngleLimit);
+
+        const auto withinTravel = [&](float scale) {
+            const float rocker = scale * rockerAngle;
+            const float bogie = scale * bogieAngle;
+            const float hingeTravel = heightChange(bogiePivot - rockerPivot, rocker);
+            const auto allowed = [&](float displacement) {
+                return displacement >= -physics.suspensionDroop && displacement <= physics.suspensionBump;
+            };
+            return allowed(heightChange(frontCenter - rockerPivot, rocker)) &&
+                   allowed(hingeTravel + heightChange(middleCenter - bogiePivot, bogie)) &&
+                   allowed(hingeTravel + heightChange(rearCenter - bogiePivot, bogie));
+        };
+        if (!withinTravel(1.0f)) {
+            // Pull both joints toward their neutral pose until every hub clears its stop.
+            float low = 0.0f;
+            float high = 1.0f;
+            for (int iteration = 0; iteration < 10; ++iteration) {
+                const float scale = 0.5f * (low + high);
+                if (withinTravel(scale)) low = scale;
+                else high = scale;
+            }
+            rockerAngle *= low;
+            bogieAngle *= low;
+        }
+
+        const auto rocker = turnAbout(rockerPivot, rockerAngle, across);
+        const auto bogie = rocker * turnAbout(bogiePivot, bogieAngle - rockerAngle, across);
+        pose.links[side] = rocker;
+        pose.links[roverSideCount + side] = bogie;
+        pose.links[2 * roverSideCount + side] = rocker * pose.links[2 * roverSideCount + side];
+        pose.links[3 * roverSideCount + side] = bogie * pose.links[3 * roverSideCount + side];
+        pose.hubs[side] = rocker * pose.hubs[side];
+        pose.hubs[middle] = bogie * pose.hubs[middle];
+        pose.hubs[rear] = bogie * pose.hubs[rear];
+    }
+    return pose;
 }
 
 void Rover::updatePhysics(DriveInput input, float seconds) {
@@ -167,6 +278,7 @@ void Rover::updatePhysics(DriveInput input, float seconds) {
     }
 
     const float speed = input.pivotRate && !steeringAligned ? 0.0f : input.pivotRate.value_or(input.speed);
+    const auto pose = runningGearPose(orientation);
     std::array<TireConstraint, roverWheelCount> tires{};
     for (std::size_t index = 0; index < wheels_.size(); ++index) {
         auto& state = wheelStates_[index];
@@ -181,24 +293,46 @@ void Rover::updatePhysics(DriveInput input, float seconds) {
         const float rimStep = tire.motorLimit / wheelRotationalMass;
         state.rimSpeed += std::clamp(tire.targetSpeed - state.rimSpeed, -rimStep, rimStep);
 
-        const auto contact = wheelContact(index, orientation);
-        if (contact.travel <= -physics.suspensionDroop) continue;
-
+        const auto& hub = pose.hubs[index];
+        const auto contact = wheelContact(index, orientation, hub);
         const float alignment = glm::dot(contact.normal, orientation[1]);
-        const bool bottomedOut = contact.travel > physics.suspensionBump;
-        // An implicit spring-damper uses the contact velocity after applying the impulse.
-        // Once the strut reaches its stop, use an inelastic contact with bounded separation speed.
+        if (alignment <= physics.minimumContactAlignment) continue;
+        const auto tangent = glm::cross(contact.normal, orientation * glm::vec3(hub[0]));
+        if (glm::dot(tangent, tangent) < 0.00000001f) continue;
+        const float supportInverseMass = inverseMassAt(contact.arm, contact.normal);
+        float targetSpeed;
+        float softness = 0.0f;
+        if (suspension_) {
+            // The wheel follows its links. Only solve contacts that touch or can touch during this step.
+            const float penetration = contact.travel * alignment;
+            if (penetration < 0.0f && glm::dot(velocityAt(contact.arm), contact.normal) * seconds >= penetration) continue;
+
+            const float damping = 2.0f * contactDampingRatio * std::sqrt(contactStiffness / supportInverseMass);
+            const float response = damping + contactStiffness * seconds;
+            const float springTarget = penetration < 0.0f ? penetration / seconds
+                : std::min(contactStiffness * penetration / response, physics.maxSeparationSpeed);
+            // Blend into firm separation when the wheel exceeds the contact's compliant range.
+            const float hardBlend = glm::smoothstep(softContactLimit, hardContactDepth, penetration);
+            const float hardTarget = separationSpeed(std::max(0.0f, penetration - softContactLimit), seconds, physics);
+            targetSpeed = glm::mix(springTarget, std::max(springTarget, hardTarget), hardBlend);
+            softness = (1.0f - hardBlend) / (seconds * response);
+        } else {
+            if (contact.travel <= -physics.suspensionDroop) continue;
+            const bool bottomedOut = contact.travel > physics.suspensionBump;
+            // Implicit spring-damper support for models exported with linear wheel travel.
+            targetSpeed = bottomedOut ? separationSpeed((contact.travel - physics.suspensionBump) * alignment, seconds, physics)
+                                      : springRate * (contact.travel + physics.suspensionDroop) * alignment / springResponse;
+            if (!bottomedOut) softness = 1.0f / (seconds * springResponse);
+        }
         tire.support = {
             .arm = contact.arm,
             .normal = contact.normal,
-            .inverseMass = inverseMassAt(contact.arm, contact.normal),
-            .targetSpeed = bottomedOut ? separationSpeed((contact.travel - physics.suspensionBump) * alignment, seconds, physics)
-                                       : springRate * (contact.travel + physics.suspensionDroop) * alignment / springResponse,
-            .softness = bottomedOut ? 0.0f : 1.0f / (seconds * springResponse),
+            .inverseMass = supportInverseMass,
+            .targetSpeed = targetSpeed,
+            .softness = softness,
         };
 
-        const auto axle = orientation * glm::vec3(wheelHeading.y, 0.0f, wheelHeading.x);
-        tire.forward = glm::normalize(glm::cross(contact.normal, axle));
+        tire.forward = glm::normalize(tangent);
         tire.lateral = glm::cross(tire.forward, contact.normal);
         tire.inverseMass = {inverseMassAt(contact.arm, tire.forward), inverseMassAt(contact.arm, tire.lateral)};
     }
@@ -286,16 +420,18 @@ glm::mat4 Rover::chassisTransform() const {
     return transform;
 }
 
-std::array<glm::mat4, roverWheelCount> Rover::wheelTransforms(const glm::mat4& chassis) const {
-    const glm::mat3 orientation(chassis);
-    std::array<glm::mat4, roverWheelCount> transforms;
+void Rover::setRunningGearTransforms(RoverFrame& frame) const {
+    const glm::mat3 orientation(frame.chassis);
+    const auto pose = runningGearPose(orientation);
     for (std::size_t index = 0; index < wheels_.size(); ++index) {
-        const auto contact = wheelContact(index, orientation);
-        auto center = wheels_[index].center;
-        center.y += suspensionTravel(contact.travel, settings_.physics);
-        const auto hub = glm::translate(chassis, center);
-        const auto steered = glm::rotate(hub, -wheelStates_[index].steering, up);
-        transforms[index] = glm::rotate(steered, wheelStates_[index].spin, {1.0f, 0.0f, 0.0f});
+        auto hub = pose.hubs[index];
+        if (!suspension_) {
+            const auto contact = wheelContact(index, orientation, hub);
+            hub[3].y += suspensionTravel(contact.travel, settings_.physics);
+        }
+        frame.wheelTransforms[index] = glm::rotate(frame.chassis * hub, wheelStates_[index].spin, across);
     }
-    return transforms;
+    for (std::size_t index = 0; index < pose.links.size(); ++index) {
+        frame.suspensionTransforms[index] = frame.chassis * pose.links[index];
+    }
 }

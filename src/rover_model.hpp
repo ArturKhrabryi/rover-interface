@@ -17,7 +17,7 @@ struct RoverPart {
     std::uint32_t firstIndex;
     std::uint32_t indexCount;
     std::uint32_t texture;
-    // Zero uses the chassis transform. Values 1 through 6 select a wheel.
+    // Chassis, six wheels, then rockers, bogies and steering knuckles.
     std::uint32_t transform;
     glm::vec4 colorAndRoughness;
 };
@@ -33,6 +33,7 @@ struct RoverModel {
     RoverChassis chassis;
     std::optional<RoverWheels> wheels;
     RoverCameraRig cameras;
+    std::optional<RoverSuspensionRig> suspension;
     std::vector<RoverVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<RoverPart> parts;

@@ -279,7 +279,7 @@ void run() {
     }
 
     const Terrain terrain;
-    Rover rover(terrain, settings.rover, model.chassis, model.wheels, model.cameras);
+    Rover rover(terrain, settings.rover, model.chassis, model.wheels, model.cameras, model.suspension);
     Renderer renderer(window.get(), terrain, std::move(model));
     AppInput input(settings.console);
     connectInput(window.get(), input);

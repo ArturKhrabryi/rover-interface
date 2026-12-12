@@ -784,9 +784,11 @@ struct Renderer::Impl {
         std::optional<std::uint32_t> activeTransform;
         for (const auto& part : roverParts) {
             if (part.transform != activeTransform) {
-                const auto& transform = part.transform == 0 ? frame.chassis : frame.wheelTransforms[part.transform - 1];
-                const auto worldToPart = glm::inverse(transform);
-                const RoverSceneParams roverScene{scene.viewProjection * transform, worldToPart * scene.eyePosition,
+                const auto& partToWorld = part.transform == 0 ? frame.chassis
+                    : part.transform <= roverWheelCount ? frame.wheelTransforms[part.transform - 1]
+                                                        : frame.suspensionTransforms[part.transform - 1 - roverWheelCount];
+                const auto worldToPart = glm::inverse(partToWorld);
+                const RoverSceneParams roverScene{scene.viewProjection * partToWorld, worldToPart * scene.eyePosition,
                     worldToPart * glm::vec4(glm::vec3(scene.sunAndScale), 0.0f), worldToPart * worldUp};
                 command.pushConstants<RoverSceneParams>(*roverLayout, sceneStages, 0, roverScene);
                 activeTransform = part.transform;

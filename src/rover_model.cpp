@@ -16,7 +16,8 @@ namespace {
 constexpr char modelName[] = "rover-mesh.bin";
 constexpr std::array staticModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '1'};
 constexpr std::array wheelModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '2'};
-constexpr std::array modelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '3'};
+constexpr std::array cameraModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '3'};
+constexpr std::array modelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '4'};
 
 struct ModelHeader {
     std::array<char, 8> signature;
@@ -41,6 +42,7 @@ static_assert(sizeof(StaticModelPart) == 28);
 static_assert(sizeof(RoverPart) == 32);
 static_assert(sizeof(RoverWheels) == roverWheelCount * 16);
 static_assert(sizeof(RoverCameraRig) == 40);
+static_assert(sizeof(RoverSuspensionRig) == roverSuspensionPartCount * 12);
 
 [[noreturn]] void invalidModel(std::string_view reason) {
     throw std::runtime_error("Invalid rover-mesh.bin (" + std::string(reason) + ")");
@@ -121,7 +123,8 @@ std::vector<RoverPart> readParts(ModelReader& reader, std::uint32_t count, bool 
 RoverModel loadRoverModel() {
     ModelReader reader(executableDirectory() / modelName);
     const auto header = reader.read<ModelHeader>();
-    const bool hasCameras = header.signature == modelSignature;
+    const bool hasSuspension = header.signature == modelSignature;
+    const bool hasCameras = hasSuspension || header.signature == cameraModelSignature;
     const bool articulated = hasCameras || header.signature == wheelModelSignature;
     if (!articulated && header.signature != staticModelSignature) invalidModel("resource version");
     if (header.vertexCount == 0 || header.indexCount == 0 || header.partCount == 0 ||
@@ -153,10 +156,32 @@ RoverModel loadRoverModel() {
         invalidModel("camera geometry");
     }
 
+    std::optional<RoverSuspensionRig> suspension;
+    if (hasSuspension) {
+        suspension = reader.read<RoverSuspensionRig>();
+        if (!std::ranges::all_of(suspension->rockerPivots, finitePoint) ||
+            !std::ranges::all_of(suspension->bogiePivots, finitePoint) ||
+            !std::ranges::all_of(suspension->steeringPivots, finitePoint)) {
+            invalidModel("suspension geometry");
+        }
+        for (std::size_t side = 0; side < roverSideCount; ++side) {
+            const auto& front = (*wheels)[side].center;
+            const auto& middle = (*wheels)[roverSideCount + side].center;
+            const auto& rear = (*wheels)[2 * roverSideCount + side].center;
+            const auto& rocker = suspension->rockerPivots[side];
+            const auto& bogie = suspension->bogiePivots[side];
+            if (!(front.z < rocker.z && rocker.z < bogie.z &&
+                  middle.z < bogie.z && bogie.z < rear.z)) {
+                invalidModel("suspension pivot order");
+            }
+        }
+    }
+
     RoverModel model{
         .chassis = chassis,
         .wheels = wheels,
         .cameras = cameras,
+        .suspension = suspension,
         .vertices = reader.readArray<RoverVertex>(header.vertexCount),
         .indices = reader.readArray<std::uint32_t>(header.indexCount),
         .parts = readParts(reader, header.partCount, articulated),
@@ -166,19 +191,20 @@ RoverModel loadRoverModel() {
         invalidModel("vertex index");
     }
     std::uint32_t nextIndex = 0;
-    std::array<bool, roverWheelCount> wheelParts{};
+    std::array<bool, roverWheelCount + roverSuspensionPartCount> movingParts{};
+    const auto movingPartCount = hasSuspension ? movingParts.size() : articulated ? roverWheelCount : 0;
     for (const auto& part : model.parts) {
         if (part.firstIndex != nextIndex || part.indexCount == 0 || part.indexCount % 3 != 0 ||
             part.indexCount > header.indexCount - nextIndex || part.texture >= header.textureCount) {
             invalidModel("material index range");
         }
-        if (part.transform > wheelParts.size()) invalidModel("wheel mesh index");
-        if (part.transform != 0) wheelParts[part.transform - 1] = true;
+        if (part.transform > movingPartCount) invalidModel("mesh transform index");
+        if (part.transform != 0) movingParts[part.transform - 1] = true;
         nextIndex += part.indexCount;
     }
     if (nextIndex != header.indexCount) invalidModel("mesh parts");
-    if (articulated && !std::ranges::all_of(wheelParts, [](bool present) { return present; })) {
-        invalidModel("missing wheel geometry");
+    if (!std::ranges::all_of(std::span(movingParts).first(movingPartCount), [](bool present) { return present; })) {
+        invalidModel("missing moving part geometry");
     }
     if (header.textureCount > reader.remaining() / 12) invalidModel("texture count");
     model.textures.reserve(header.textureCount);

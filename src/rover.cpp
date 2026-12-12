@@ -119,9 +119,9 @@ std::optional<glm::vec2> pickTerrain(const Terrain& terrain, const glm::mat4& vi
 }
 
 Rover::Rover(const Terrain& terrain, const RoverSettings& settings, RoverChassis chassis,
-             std::optional<RoverWheels> wheels, RoverCameraRig cameras)
+             std::optional<RoverWheels> wheels, RoverCameraRig cameras, std::optional<RoverSuspensionRig> suspension)
     : terrain_(terrain), settings_(settings), chassis_(chassis), wheels_(wheels ? *wheels : wheelsFromAxles(chassis)),
-      cameras_(cameras), cameraLooks_{CameraLook{.angles = {0.0f, settings.camera.mastInitialPitch}},
+      cameras_(cameras), suspension_(suspension), cameraLooks_{CameraLook{.angles = {0.0f, settings.camera.mastInitialPitch}},
                                      CameraLook{.angles = {0.0f, settings.camera.hazardInitialPitch}},
                                      CameraLook{.angles = {0.0f, settings.camera.hazardInitialPitch}},
                                      CameraLook{.angles = {0.0f, settings.camera.debugInitialPitch}}},
@@ -287,7 +287,7 @@ RoverFrame Rover::update(DriveMode mode, RadioSticks radio, float seconds, Rover
     const float acceleration = seconds > 0.0f ? (speed - previousSpeed) / seconds : 0.0f;
     const auto chassis = chassisTransform();
     const auto activeView = cameraView(chassis, camera, aspect);
-    return {activeView, projection(aspect), chassis, wheelTransforms(chassis), {
+    RoverFrame frame{activeView, projection(aspect), chassis, {}, {}, {
         .position = groundPosition(),
         .yaw = yaw(),
         .cameraYaw = std::atan2(-activeView[0][2], activeView[2][2]),
@@ -298,6 +298,8 @@ RoverFrame Rover::update(DriveMode mode, RadioSticks radio, float seconds, Rover
         .motion = motion_,
         .destination = destination_,
     }};
+    setRunningGearTransforms(frame);
+    return frame;
 }
 
 Rover::DriveInput Rover::manualInput(RadioSticks radio) const {

@@ -1,4 +1,4 @@
-"""Bake the supplied GLB into the static resource read by rover_model.cpp."""
+"""Bake the supplied GLB into the resource read by rover_model.cpp."""
 
 import argparse
 from pathlib import Path
@@ -13,6 +13,11 @@ import numpy as np
 # Blender's front is -Y for this asset. The simulator uses Y up and -Z front.
 TO_ROVER = np.array([[-1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]])
 WHEEL_MESH = "Wheels_objs"
+SUSPENSION_MESH = "suspension"
+ROCKER_TRANSFORM = 7
+BOGIE_TRANSFORM = 9
+KNUCKLE_TRANSFORM = 11
+STEERING_AXIS_X = 1.062
 
 
 def deploy_mast(scene):
@@ -95,6 +100,68 @@ def split_wheels(obj, points, triangles, slots, axles):
     return wheel, np.asarray(geometry)
 
 
+def suspension_pivots(wheels):
+    # Centres of the rocker and bogie bearings in the supplied model, measured from the ground.
+    rockers = [(-0.80, 0.918, -0.214), (0.80, 0.918, -0.214)]
+    bogies = [(-0.92, 0.663, 0.540), (0.92, 0.663, 0.540)]
+    knuckles = wheels[[0, 1, 4, 5], :3].copy()
+    knuckles[:, 0] = np.copysign(STEERING_AXIS_X, knuckles[:, 0])
+    return np.asarray([*rockers, *bogies, *knuckles], dtype="<f4")
+
+
+def suspension_transforms(points, triangles, axles):
+    # The source mesh has separate parts, with split vertices along material and UV seams.
+    # Weld the positions for grouping only so all faces of each part share one transform.
+    _, welded = np.unique(np.rint(points * 1000), axis=0, return_inverse=True)
+    parents = list(range(welded.max() + 1))
+
+    def root(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for a, b, c in welded[triangles]:
+        parents[root(b)] = parents[root(a)]
+        parents[root(c)] = parents[root(a)]
+
+    components = {}
+    for index, first in enumerate(welded[triangles[:, 0]]):
+        components.setdefault(root(first), []).append(index)
+
+    transforms = np.zeros(len(triangles), dtype=np.int32)
+    steering_flanges = set()
+    for faces in components.values():
+        corners = points[triangles[faces].ravel()]
+        low, high = corners.min(axis=0), corners.max(axis=0)
+        x, y, z = (low + high) * 0.5
+        side = int(x > 0)
+        front = abs(z - axles[0, 1]) < 0.18
+        rear = abs(z - axles[2, 1]) < 0.18
+        # Include the fasteners on the inboard extension of each steering knuckle.
+        inboard_hardware = 0.60 < abs(x) < 0.93 and low[1] < 0.67
+        # The lower flange joins the upright to the shaft below the motor housing.
+        steering_flange = abs(abs(x) - STEERING_AXIS_X) < 0.10 and 0.565 < low[1] and high[1] < 0.66
+        if (front or rear) and (low[1] < 0.56 or inboard_hardware or steering_flange):
+            knuckle = KNUCKLE_TRANSFORM + 2 * rear + side
+            transforms[faces] = knuckle
+            if steering_flange:
+                steering_flanges.add(knuckle)
+        elif abs(x) < 0.70 or y > 1.05:
+            # Chassis bearings and the differential above them belong to the body.
+            continue
+        elif rear or (z > -0.03 and y < 0.73 and (z < 0.33 or abs(x) >= 0.83)):
+            transforms[faces] = BOGIE_TRANSFORM + side
+        else:
+            transforms[faces] = ROCKER_TRANSFORM + side
+
+    if set(transforms) != set(range(ROCKER_TRANSFORM, KNUCKLE_TRANSFORM + 4)) | {0}:
+        raise ValueError(f"{SUSPENSION_MESH} is missing one or more suspension parts")
+    if steering_flanges != set(range(KNUCKLE_TRANSFORM, KNUCKLE_TRANSFORM + 4)):
+        raise ValueError(f"{SUSPENSION_MESH} is missing one or more steering flanges")
+    return transforms
+
+
 def mesh_data(objects, depsgraph, ground, axles):
     vertices = []
     groups = {}
@@ -131,6 +198,8 @@ def mesh_data(objects, depsgraph, ground, axles):
                 wheel, wheels = split_wheels(obj, points, triangles, slots, axles)
                 transforms = wheel[triangles[:, 0]] + 1
                 points -= wheels[wheel, :3]
+            elif source.name == SUSPENSION_MESH:
+                transforms = suspension_transforms(points, loop_vertices[loops], axles)
             else:
                 transforms = np.zeros(len(loops), dtype=np.int32)
             used_loops, triangle_corners = np.unique(loops.ravel(), return_inverse=True)
@@ -216,6 +285,8 @@ def bake(source_path, target_path):
     objects = sorted((obj for obj in scene.objects
                       if obj.type == "MESH" and not obj.hide_render and obj not in shapes),
                      key=lambda obj: obj.name)
+    if not any(obj.name == SUSPENSION_MESH for obj in objects):
+        raise ValueError(f"Could not export {SUSPENSION_MESH}")
     ground, eye, axles = chassis_geometry(scene, depsgraph)
     vertices, groups, wheels, low, high = mesh_data(objects, depsgraph, ground, axles)
     front = chassis_camera(scene, depsgraph, ground, ("hazcams_front", "hazcams_front_cover"), -1)
@@ -236,14 +307,15 @@ def bake(source_path, target_path):
         draws.append(struct.pack("<4I4f", first_index, packed.size, texture_index, transform, *color))
         first_index += packed.size
 
-    # ROVER003 adds the front/rear mounts and model bounds after the wheel records.
+    # ROVER004 adds the rocker, bogie and steering pivots after the camera rig.
     with tempfile.TemporaryDirectory(dir=target_path.parent) as temp_dir:
         temp_path = Path(temp_dir) / target_path.name
         with temp_path.open("wb") as output:
-            output.write(struct.pack("<8s4I9f", b"ROVER003", len(vertices), first_index,
+            output.write(struct.pack("<8s4I9f", b"ROVER004", len(vertices), first_index,
                                      len(draws), len(textures), *eye, *axles.ravel()))
             output.write(wheels.astype("<f4").tobytes())
             output.write(struct.pack("<10f", *front, *rear, *center, radius))
+            output.write(suspension_pivots(wheels).tobytes())
             output.write(vertices.tobytes())
             for group in indices:
                 output.write(group.tobytes())
