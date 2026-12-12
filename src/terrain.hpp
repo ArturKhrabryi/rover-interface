@@ -25,6 +25,7 @@ struct MarsCoordinates {
 class Terrain {
 public:
     static constexpr float halfSize = 160.0f;
+    static constexpr int gridSize = 801;
     static constexpr glm::vec2 spawnPosition{6.0f, 0.0f};
     static constexpr glm::vec3 sunDirection{-0.76f, 0.39f, -0.52f};
 
@@ -35,9 +36,9 @@ public:
     static glm::dvec2 fromMarsCoordinates(MarsCoordinates coordinates);
 
     const std::vector<TerrainVertex>& vertices() const { return vertices_; }
-    const std::vector<std::uint16_t>& indices() const { return indices_; }
+    const std::vector<std::uint32_t>& indices() const { return indices_; }
 
 private:
     std::vector<TerrainVertex> vertices_;
-    std::vector<std::uint16_t> indices_;
+    std::vector<std::uint32_t> indices_;
 };

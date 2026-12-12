@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(mars_surface LANGUAGES C CXX)
 
 find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
+find_package(Threads REQUIRED)
 
 include(FetchContent)
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "Build GLFW documentation")
@@ -37,28 +38,25 @@ foreach(material IN ITEMS terrain rover hud)
     endforeach()
 endforeach()
 
-set(regolith_image "${CMAKE_CURRENT_SOURCE_DIR}/assets/mars-regolith.ppm")
-set(regolith_header "${CMAKE_CURRENT_BINARY_DIR}/regolith_rgb.hpp")
-set(regolith_embed "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_regolith.cmake")
-add_custom_command(
-    OUTPUT "${regolith_header}"
-    COMMAND "${CMAKE_COMMAND}" "-DINPUT=${regolith_image}" "-DOUTPUT=${regolith_header}" -P "${regolith_embed}"
-    DEPENDS "${regolith_image}" "${regolith_embed}"
-    VERBATIM
-)
-
-add_executable(mars src/main.cpp src/terrain.cpp src/renderer.cpp src/hud.cpp src/surface_material.cpp src/rover.cpp src/console.cpp
-    src/rover_physics.cpp src/rover_model.cpp src/settings.cpp ${shader_headers} "${regolith_header}")
+add_executable(mars src/main.cpp src/terrain.cpp src/terrain_lod.cpp src/renderer.cpp src/hud.cpp src/surface_material.cpp src/rover.cpp src/console.cpp
+    src/rover_physics.cpp src/rover_model.cpp src/settings.cpp ${shader_headers})
 target_compile_features(mars PRIVATE cxx_std_20)
 set_target_properties(mars PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(mars PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(mars PRIVATE Vulkan::Vulkan glfw glm::glm)
+target_link_libraries(mars PRIVATE Vulkan::Vulkan glfw glm::glm Threads::Threads)
 
 set(rover_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/rover-mesh.bin")
 add_custom_target(mars_rover_asset
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mars>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${rover_asset}" "$<TARGET_FILE_DIR:mars>/rover-mesh.bin"
     DEPENDS "${rover_asset}"
+    VERBATIM
+)
+set(regolith_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/mars-regolith.ppm")
+add_custom_target(mars_surface_asset
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mars>"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${regolith_asset}" "$<TARGET_FILE_DIR:mars>/mars-regolith.ppm"
+    DEPENDS "${regolith_asset}"
     VERBATIM
 )
 set(mars_ini "${CMAKE_CURRENT_SOURCE_DIR}/mars.ini")
@@ -69,4 +67,4 @@ add_custom_target(mars_config
     DEPENDS "${mars_ini}" "${copy_default_ini}"
     VERBATIM
 )
-add_dependencies(mars mars_rover_asset mars_config)
+add_dependencies(mars mars_rover_asset mars_surface_asset mars_config)

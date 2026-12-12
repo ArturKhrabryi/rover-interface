@@ -4,15 +4,31 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <thread>
 
 #include <glm/geometric.hpp>
 #include <glm/trigonometric.hpp>
 #include <glm/vec2.hpp>
 
 namespace {
-constexpr int gridSize = 201;
+constexpr int gridSize = Terrain::gridSize;
 constexpr float step = 2.0f * Terrain::halfSize / (gridSize - 1);
-static_assert(gridSize * gridSize - 1 <= std::numeric_limits<std::uint16_t>::max());
+static_assert(static_cast<std::uint64_t>(gridSize) * gridSize - 1 <= std::numeric_limits<int>::max());
+
+template <typename BuildRow>
+void buildRows(int workerCount, const BuildRow& buildRow) {
+    const auto buildBand = [&](int worker) {
+        const int begin = worker * gridSize / workerCount;
+        const int end = (worker + 1) * gridSize / workerCount;
+        for (int row = begin; row < end; ++row) buildRow(row);
+    };
+    std::vector<std::jthread> workers;
+    workers.reserve(workerCount - 1);
+    for (int worker = 1; worker < workerCount; ++worker) {
+        workers.emplace_back(buildBand, worker);
+    }
+    buildBand(0);
+}
 
 constexpr MarsCoordinates spawnCoordinates{18.44463, 77.45088};
 constexpr double marsRadius = 3'389'500.0;
@@ -71,8 +87,9 @@ float relief(glm::vec2 point) {
 }
 
 float sunVisibility(const Terrain& terrain, glm::vec3 position, glm::vec2 towardSun, float sunSlope) {
+    constexpr float sunSampleStep = 1.6f;
     float occlusion = 0.0f;
-    for (float distance = step; distance <= 72.0f; distance += step) {
+    for (float distance = sunSampleStep; distance <= 72.0f; distance += sunSampleStep) {
         const glm::vec2 sample = glm::vec2(position.x, position.z) + towardSun * distance;
         if (std::abs(sample.x) > Terrain::halfSize || std::abs(sample.y) > Terrain::halfSize) {
             break;
@@ -91,8 +108,9 @@ float sunVisibility(const Terrain& terrain, glm::vec3 position, glm::vec2 toward
 Terrain::Terrain() {
     constexpr glm::vec2 sampleX{2.0f, 0.0f};
     constexpr glm::vec2 sampleZ{0.0f, 2.0f};
+    const int workerCount = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
     vertices_.resize(gridSize * gridSize);
-    for (int row = 0; row < gridSize; ++row) {
+    buildRows(workerCount, [&](int row) {
         for (int column = 0; column < gridSize; ++column) {
             const glm::vec2 point{static_cast<float>(column) * step - halfSize,
                                   static_cast<float>(row) * step - halfSize};
@@ -101,14 +119,16 @@ Terrain::Terrain() {
             const float height = 0.5f * relief(point) + 0.125f * neighbors;
             vertices_[vertexIndex(column, row)].position = {point.x, height, point.y};
         }
-    }
+    });
 
     const glm::vec2 sunHorizontal{sunDirection.x, sunDirection.z};
     const float sunRun = glm::length(sunHorizontal);
     const auto towardSun = sunHorizontal / sunRun;
     const float sunSlope = sunDirection.y / sunRun;
-    indices_.reserve((gridSize - 1) * (gridSize - 1) * 6);
-    for (int row = 0; row < gridSize; ++row) {
+    // Lighting samples neighboring heights, so it starts after every height band has finished.
+    constexpr int cellCount = gridSize - 1;
+    indices_.resize(cellCount * cellCount * 6);
+    buildRows(workerCount, [&](int row) {
         for (int column = 0; column < gridSize; ++column) {
             const auto across = vertices_[vertexIndex(std::min(column + 1, gridSize - 1), row)].position
                               - vertices_[vertexIndex(std::max(column - 1, 0), row)].position;
@@ -124,14 +144,15 @@ Terrain::Terrain() {
             vertex.lighting = {sunVisibility(*this, position, towardSun, sunSlope), 1.0f - 0.3f * cavity};
 
             if (column + 1 < gridSize && row + 1 < gridSize) {
-                const auto topLeft = static_cast<std::uint16_t>(vertexIndex(column, row));
-                const auto topRight = static_cast<std::uint16_t>(vertexIndex(column + 1, row));
-                const auto bottomLeft = static_cast<std::uint16_t>(vertexIndex(column, row + 1));
-                const auto bottomRight = static_cast<std::uint16_t>(vertexIndex(column + 1, row + 1));
-                indices_.insert(indices_.end(), {topLeft, bottomLeft, topRight, topRight, bottomLeft, bottomRight});
+                const auto topLeft = static_cast<std::uint32_t>(vertexIndex(column, row));
+                const auto topRight = static_cast<std::uint32_t>(vertexIndex(column + 1, row));
+                const auto bottomLeft = static_cast<std::uint32_t>(vertexIndex(column, row + 1));
+                const auto bottomRight = static_cast<std::uint32_t>(vertexIndex(column + 1, row + 1));
+                const std::array quad{topLeft, bottomLeft, topRight, topRight, bottomLeft, bottomRight};
+                std::copy(quad.begin(), quad.end(), indices_.begin() + 6 * (row * cellCount + column));
             }
         }
-    }
+    });
 }
 
 float Terrain::heightAt(float worldX, float worldZ) const {

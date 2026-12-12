@@ -4,7 +4,7 @@ layout(push_constant) uniform RoverScene {
     mat4 clipFromPart;
     vec4 eyePosition;
     vec4 sunDirection;
-    vec4 chassisUp;
+    vec4 worldUp;
     vec4 colorAndRoughness;
 } scene;
 

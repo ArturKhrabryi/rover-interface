@@ -3,9 +3,12 @@
 #include "rover_model.hpp"
 #include "surface_material.hpp"
 #include "terrain.hpp"
+#include "terrain_lod.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -34,8 +37,72 @@ constexpr auto noTimeout = std::numeric_limits<std::uint64_t>::max();
 constexpr const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
 constexpr std::size_t hudVertexCapacity = 5'120;
 constexpr glm::vec4 skyColor{0.40f, 0.262f, 0.202f, 1.0f};
+constexpr glm::vec4 worldUp{0.0f, 1.0f, 0.0f, 0.0f};
 constexpr auto hostMemory = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
 constexpr auto sceneStages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
+
+float srgbToLinear(float value) {
+    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
+
+float linearToSrgb(float value) {
+    return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+}
+
+void appendMipmaps(std::vector<std::uint8_t>& pixels, vk::Extent3D extent, std::uint32_t levels, bool srgb) {
+    auto width = extent.width;
+    auto height = extent.height;
+    std::size_t offset = 0;
+    for (std::uint32_t level = 1; level < levels; ++level) {
+        const auto nextWidth = std::max(1u, width / 2);
+        const auto nextHeight = std::max(1u, height / 2);
+        const auto nextOffset = pixels.size();
+        pixels.resize(nextOffset + static_cast<std::size_t>(nextWidth) * nextHeight * 4);
+        const float area = static_cast<float>(width) * static_cast<float>(height);
+
+        // Integrate the whole source footprint, including the last texel of an odd-sized level.
+        for (std::uint32_t row = 0; row < nextHeight; ++row) {
+            const auto top = static_cast<std::uint64_t>(row) * height;
+            const auto bottom = top + height;
+            for (std::uint32_t column = 0; column < nextWidth; ++column) {
+                const auto left = static_cast<std::uint64_t>(column) * width;
+                const auto right = left + width;
+                glm::vec4 sum(0.0f);
+                for (auto sy = top / nextHeight; sy <= (bottom - 1) / nextHeight; ++sy) {
+                    const auto overlapY = std::min(bottom, (sy + 1) * nextHeight) - std::max(top, sy * nextHeight);
+                    for (auto sx = left / nextWidth; sx <= (right - 1) / nextWidth; ++sx) {
+                        const auto overlapX = std::min(right, (sx + 1) * nextWidth) - std::max(left, sx * nextWidth);
+                        const auto index = offset + (static_cast<std::size_t>(sy) * width + sx) * 4;
+                        glm::vec4 sample(pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]);
+                        sample /= 255.0f;
+                        if (srgb) {
+                            sample.r = srgbToLinear(sample.r) * sample.a;
+                            sample.g = srgbToLinear(sample.g) * sample.a;
+                            sample.b = srgbToLinear(sample.b) * sample.a;
+                        }
+                        sum += sample * static_cast<float>(overlapX * overlapY);
+                    }
+                }
+
+                auto result = sum / area;
+                if (srgb && result.a > 0.0f) {
+                    result.r = linearToSrgb(result.r / result.a);
+                    result.g = linearToSrgb(result.g / result.a);
+                    result.b = linearToSrgb(result.b / result.a);
+                } else if (srgb) {
+                    result = {1.0f, 1.0f, 1.0f, 0.0f};
+                }
+                const auto index = nextOffset + (static_cast<std::size_t>(row) * nextWidth + column) * 4;
+                for (int channel = 0; channel < 4; ++channel) {
+                    pixels[index + channel] = static_cast<std::uint8_t>(std::clamp(result[channel], 0.0f, 1.0f) * 255.0f + 0.5f);
+                }
+            }
+        }
+        offset = nextOffset;
+        width = nextWidth;
+        height = nextHeight;
+    }
+}
 
 struct Buffer {
     vk::raii::DeviceMemory memory{nullptr};
@@ -77,7 +144,7 @@ struct RoverSceneParams {
     glm::mat4 clipFromPart;
     glm::vec4 eyePosition;
     glm::vec4 sunDirection;
-    glm::vec4 chassisUp;
+    glm::vec4 worldUp;
 };
 
 static_assert(sizeof(SceneParams) == 112);
@@ -90,12 +157,17 @@ struct PresentImage {
     vk::raii::Semaphore rendered;
 };
 
+struct Attachment {
+    vk::raii::DeviceMemory memory{nullptr};
+    vk::raii::Image image{nullptr};
+    vk::raii::ImageView view{nullptr};
+};
+
 struct Swapchain {
     vk::raii::SwapchainKHR handle{nullptr};
     vk::Extent2D extent;
-    vk::raii::DeviceMemory depthMemory{nullptr};
-    vk::raii::Image depthImage{nullptr};
-    vk::raii::ImageView depthView{nullptr};
+    Attachment color;
+    Attachment depth;
     std::vector<PresentImage> images;
 };
 }
@@ -110,10 +182,11 @@ struct Renderer::Impl {
     vk::raii::Queue present{nullptr};
     std::uint32_t graphicsFamily = 0;
     std::uint32_t presentFamily = 0;
+    float textureAnisotropy = 1.0f;
 
+    TerrainLod terrainLod;
     Buffer geometry;
     vk::DeviceSize indexOffset = 0;
-    std::uint32_t indexCount = 0;
     Buffer roverGeometry;
     vk::DeviceSize roverIndexOffset = 0;
     std::vector<RoverPart> roverParts;
@@ -140,6 +213,7 @@ struct Renderer::Impl {
 
     vk::Format colorFormat = vk::Format::eUndefined;
     vk::Format depthFormat = vk::Format::eUndefined;
+    vk::SampleCountFlagBits samples = vk::SampleCountFlagBits::e1;
     vk::raii::PipelineLayout layout{nullptr};
     vk::raii::PipelineLayout roverLayout{nullptr};
     vk::raii::RenderPass renderPass{nullptr};
@@ -149,7 +223,8 @@ struct Renderer::Impl {
     std::optional<Swapchain> swapchain;
     vk::Extent2D framebufferSize{};
 
-    Impl(GLFWwindow* window, const Terrain& terrain, const RoverModel& model) : roverParts(model.parts) {
+    Impl(GLFWwindow* window, const Terrain& terrain, const RoverModel& model)
+        : terrainLod(terrain), roverParts(model.parts) {
         std::uint32_t extensionCount = 0;
         const char** extensions = glfwGetRequiredInstanceExtensions(&extensionCount);
         if (!extensions) {
@@ -176,11 +251,16 @@ struct Renderer::Impl {
             vk::DeviceQueueCreateInfo{.queueFamilyIndex = graphicsFamily, .queueCount = 1, .pQueuePriorities = &priority},
             vk::DeviceQueueCreateInfo{.queueFamilyIndex = presentFamily, .queueCount = 1, .pQueuePriorities = &priority},
         };
+        const vk::PhysicalDeviceFeatures features{.samplerAnisotropy = physical.getFeatures().samplerAnisotropy};
+        if (features.samplerAnisotropy) {
+            textureAnisotropy = std::min(8.0f, physical.getProperties().limits.maxSamplerAnisotropy);
+        }
         auto nativeDevice = (*physical).createDeviceUnique({
             .queueCreateInfoCount = graphicsFamily == presentFamily ? 1u : 2u,
             .pQueueCreateInfos = queues.data(),
             .enabledExtensionCount = 1,
             .ppEnabledExtensionNames = &swapchainExtension,
+            .pEnabledFeatures = &features,
         });
         device = vk::raii::Device(physical, static_cast<VkDevice>(*nativeDevice));
         static_cast<void>(nativeDevice.release());
@@ -194,9 +274,8 @@ struct Renderer::Impl {
         frameDone = device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
         acquired = device.createSemaphore({});
         const auto terrainVertices = std::as_bytes(std::span(terrain.vertices()));
-        geometry = uploadGeometry(terrainVertices, std::as_bytes(std::span(terrain.indices())));
+        geometry = uploadGeometry(terrainVertices, std::as_bytes(terrainLod.indices()));
         indexOffset = terrainVertices.size();
-        indexCount = static_cast<std::uint32_t>(terrain.indices().size());
         const auto roverVertices = std::as_bytes(std::span(model.vertices));
         roverGeometry = uploadGeometry(roverVertices, std::as_bytes(std::span(model.indices)));
         roverIndexOffset = roverVertices.size();
@@ -308,19 +387,17 @@ struct Renderer::Impl {
     }
 
     Texture uploadTexture(std::span<const std::uint8_t> pixels, vk::Extent3D extent, vk::Format format,
-                          std::uint32_t mipLevels, vk::SamplerAddressMode addressMode) {
-        const auto staging = createBuffer(pixels.size(), vk::BufferUsageFlagBits::eTransferSrc, hostMemory);
-        {
-            const MappedMemory mapped(staging.memory, pixels.size());
-            std::memcpy(mapped.data(), pixels.data(), pixels.size());
+                          std::uint32_t mipLevels, vk::SamplerAddressMode addressMode,
+                          float anisotropy = 1.0f, float lodLimit = VK_LOD_CLAMP_NONE) {
+        std::vector<std::uint8_t> generated;
+        if (pixels.size() == static_cast<std::size_t>(extent.width) * extent.height * 4) {
+            mipLevels = std::bit_width(std::max(extent.width, extent.height));
+            if (mipLevels > 1) {
+                generated.assign(pixels.begin(), pixels.end());
+                appendMipmaps(generated, extent, mipLevels, format == vk::Format::eR8G8B8A8Srgb);
+                pixels = generated;
+            }
         }
-
-        Texture texture;
-        texture.image = device.createImage({.imageType = vk::ImageType::e2D, .format = format, .extent = extent,
-            .mipLevels = mipLevels, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled});
-        texture.memory = allocate(texture.image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
-        texture.image.bindMemory(*texture.memory, 0);
 
         std::vector<vk::BufferImageCopy> regions;
         regions.reserve(mipLevels);
@@ -333,6 +410,22 @@ struct Renderer::Impl {
                 .imageExtent = {.width = width, .height = height, .depth = 1}});
             offset += static_cast<vk::DeviceSize>(width) * height * 4;
         }
+        if (offset != pixels.size()) {
+            throw std::runtime_error("Texture data size does not match its mip levels");
+        }
+
+        const auto staging = createBuffer(pixels.size(), vk::BufferUsageFlagBits::eTransferSrc, hostMemory);
+        {
+            const MappedMemory mapped(staging.memory, pixels.size());
+            std::memcpy(mapped.data(), pixels.data(), pixels.size());
+        }
+
+        Texture texture;
+        texture.image = device.createImage({.imageType = vk::ImageType::e2D, .format = format, .extent = extent,
+            .mipLevels = mipLevels, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled});
+        texture.memory = allocate(texture.image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
+        texture.image.bindMemory(*texture.memory, 0);
 
         command.reset();
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -360,19 +453,21 @@ struct Renderer::Impl {
             .format = format, .subresourceRange = transition.subresourceRange});
         texture.sampler = device.createSampler({.magFilter = vk::Filter::eLinear, .minFilter = vk::Filter::eLinear,
             .mipmapMode = vk::SamplerMipmapMode::eLinear, .addressModeU = addressMode, .addressModeV = addressMode,
-            .addressModeW = addressMode, .maxLod = static_cast<float>(mipLevels - 1)});
+            .addressModeW = addressMode, .anisotropyEnable = anisotropy > 1.0f, .maxAnisotropy = anisotropy,
+            .maxLod = std::min(lodLimit, static_cast<float>(mipLevels - 1))});
         return texture;
     }
 
     void createTextures(const Terrain& terrain, std::span<const RoverTexture> modelTextures) {
-        surfaceMap = uploadTexture(surfaceMaterial::buildTexture(), {surfaceMaterial::tileSize, surfaceMaterial::tileSize, 1},
-            vk::Format::eR8G8B8A8Unorm, surfaceMaterial::mipLevels, vk::SamplerAddressMode::eRepeat);
+        surfaceMap = uploadTexture(surfaceMaterial::loadTexture(), {surfaceMaterial::tileWidth, surfaceMaterial::tileHeight, 1},
+            vk::Format::eR8G8B8A8Srgb, 1, vk::SamplerAddressMode::eRepeat, textureAnisotropy);
+        // The atlas gutters keep neighboring glyphs apart through mip level two.
         hudAtlas = uploadTexture(hud::buildAtlas(terrain), {hud::atlasWidth, hud::atlasHeight, 1},
-            vk::Format::eR8G8B8A8Srgb, 1, vk::SamplerAddressMode::eClampToEdge);
+            vk::Format::eR8G8B8A8Srgb, 1, vk::SamplerAddressMode::eClampToEdge, 1.0f, 2.0f);
         roverTextures.reserve(modelTextures.size());
         for (const auto& texture : modelTextures) {
             roverTextures.push_back(uploadTexture(texture.pixels, {texture.width, texture.height, 1},
-                vk::Format::eR8G8B8A8Srgb, texture.mipLevels, vk::SamplerAddressMode::eRepeat));
+                vk::Format::eR8G8B8A8Srgb, texture.mipLevels, vk::SamplerAddressMode::eRepeat, textureAnisotropy));
         }
         constexpr auto samplerType = vk::DescriptorType::eCombinedImageSampler;
         const vk::DescriptorSetLayoutBinding binding{.binding = 0, .descriptorType = samplerType, .descriptorCount = 1,
@@ -402,31 +497,58 @@ struct Renderer::Impl {
         }
     }
 
+    vk::SampleCountFlagBits supportedSamples(vk::Format format) const {
+        try {
+            const auto limits = physical.getProperties().limits;
+            const auto color = physical.getImageFormatProperties(format, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+                                                                vk::ImageUsageFlagBits::eColorAttachment, {});
+            const auto depth = physical.getImageFormatProperties(depthFormat, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+                                                                vk::ImageUsageFlagBits::eDepthStencilAttachment, {});
+            const auto supported = limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts
+                                 & color.sampleCounts & depth.sampleCounts;
+            for (const auto count : {vk::SampleCountFlagBits::e4, vk::SampleCountFlagBits::e2}) {
+                if (supported & count) return count;
+            }
+        } catch (const vk::FormatNotSupportedError&) {
+            // A presentable format can still lack a matching offscreen attachment.
+        }
+        return vk::SampleCountFlagBits::e1;
+    }
+
     void createPipeline(vk::Format format) {
         pipeline.clear();
         hudPipeline.clear();
         roverPipeline.clear();
+        samples = supportedSamples(format);
+        const bool multisampled = samples != vk::SampleCountFlagBits::e1;
         const std::array attachments{
-            vk::AttachmentDescription{.format = format, .samples = vk::SampleCountFlagBits::e1,
-                .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eStore,
+            vk::AttachmentDescription{.format = format, .samples = samples,
+                .loadOp = vk::AttachmentLoadOp::eClear,
+                .storeOp = multisampled ? vk::AttachmentStoreOp::eDontCare : vk::AttachmentStoreOp::eStore,
                 .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
-                .finalLayout = vk::ImageLayout::ePresentSrcKHR},
-            vk::AttachmentDescription{.format = depthFormat, .samples = vk::SampleCountFlagBits::e1,
+                .finalLayout = multisampled ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::ePresentSrcKHR},
+            vk::AttachmentDescription{.format = depthFormat, .samples = samples,
                 .loadOp = vk::AttachmentLoadOp::eClear, .storeOp = vk::AttachmentStoreOp::eDontCare,
                 .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
                 .finalLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal},
+            vk::AttachmentDescription{.format = format, .samples = vk::SampleCountFlagBits::e1,
+                .loadOp = vk::AttachmentLoadOp::eDontCare, .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eDontCare, .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+                .finalLayout = vk::ImageLayout::ePresentSrcKHR},
         };
         const vk::AttachmentReference color{.attachment = 0, .layout = vk::ImageLayout::eColorAttachmentOptimal};
         const vk::AttachmentReference depth{.attachment = 1, .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal};
+        const vk::AttachmentReference resolve{.attachment = 2, .layout = vk::ImageLayout::eColorAttachmentOptimal};
         const vk::SubpassDescription subpass{.pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
-            .colorAttachmentCount = 1, .pColorAttachments = &color, .pDepthStencilAttachment = &depth};
+            .colorAttachmentCount = 1, .pColorAttachments = &color,
+            .pResolveAttachments = multisampled ? &resolve : nullptr, .pDepthStencilAttachment = &depth};
         constexpr auto attachmentStages = vk::PipelineStageFlagBits::eColorAttachmentOutput
                                         | vk::PipelineStageFlagBits::eEarlyFragmentTests
                                         | vk::PipelineStageFlagBits::eLateFragmentTests;
         const vk::SubpassDependency dependency{.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
             .srcStageMask = attachmentStages, .dstStageMask = attachmentStages,
             .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eDepthStencilAttachmentWrite};
-        renderPass = device.createRenderPass({.attachmentCount = static_cast<std::uint32_t>(attachments.size()),
+        renderPass = device.createRenderPass({.attachmentCount = multisampled ? 3u : 2u,
             .pAttachments = attachments.data(), .subpassCount = 1, .pSubpasses = &subpass,
             .dependencyCount = 1, .pDependencies = &dependency});
 
@@ -452,7 +574,7 @@ struct Renderer::Impl {
         const vk::PipelineViewportStateCreateInfo viewport{.viewportCount = 1, .scissorCount = 1};
         const vk::PipelineRasterizationStateCreateInfo raster{.polygonMode = vk::PolygonMode::eFill,
             .cullMode = vk::CullModeFlagBits::eBack, .frontFace = vk::FrontFace::eCounterClockwise, .lineWidth = 1.0f};
-        const vk::PipelineMultisampleStateCreateInfo samples{.rasterizationSamples = vk::SampleCountFlagBits::e1};
+        const vk::PipelineMultisampleStateCreateInfo multisampleState{.rasterizationSamples = samples};
         const vk::PipelineDepthStencilStateCreateInfo depthTest{.depthTestEnable = true, .depthWriteEnable = true,
             .depthCompareOp = vk::CompareOp::eLess};
         const vk::PipelineColorBlendAttachmentState colorWrite{.colorWriteMask = vk::ColorComponentFlagBits::eR
@@ -464,7 +586,7 @@ struct Renderer::Impl {
         const vk::GraphicsPipelineCreateInfo pipelineInfo{
             .stageCount = static_cast<std::uint32_t>(stages.size()), .pStages = stages.data(),
             .pVertexInputState = &vertexInput, .pInputAssemblyState = &assembly, .pViewportState = &viewport,
-            .pRasterizationState = &raster, .pMultisampleState = &samples, .pDepthStencilState = &depthTest,
+            .pRasterizationState = &raster, .pMultisampleState = &multisampleState, .pDepthStencilState = &depthTest,
             .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = *layout, .renderPass = *renderPass,
         };
         pipeline = device.createGraphicsPipeline(nullptr, pipelineInfo);
@@ -542,6 +664,19 @@ struct Renderer::Impl {
             .subresourceRange = {.aspectMask = aspect, .levelCount = 1, .layerCount = 1}});
     }
 
+    Attachment createAttachment(vk::Extent2D extent, vk::Format format, vk::ImageUsageFlagBits usage,
+                                vk::ImageAspectFlagBits aspect) const {
+        Attachment attachment;
+        attachment.image = device.createImage({.imageType = vk::ImageType::e2D, .format = format,
+            .extent = {.width = extent.width, .height = extent.height, .depth = 1},
+            .mipLevels = 1, .arrayLayers = 1, .samples = samples,
+            .tiling = vk::ImageTiling::eOptimal, .usage = usage});
+        attachment.memory = allocate(attachment.image.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
+        attachment.image.bindMemory(*attachment.memory, 0);
+        attachment.view = imageView(*attachment.image, format, aspect);
+        return attachment;
+    }
+
     void recreateSwapchain(vk::Extent2D requested) {
         const auto caps = physical.getSurfaceCapabilitiesKHR(*surface);
         const auto extent = caps.currentExtent.width != std::numeric_limits<std::uint32_t>::max()
@@ -595,22 +730,20 @@ struct Renderer::Impl {
             createPipeline(format.format);
         }
 
-        next.depthImage = device.createImage({
-            .imageType = vk::ImageType::e2D, .format = depthFormat,
-            .extent = {.width = extent.width, .height = extent.height, .depth = 1},
-            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
-            .tiling = vk::ImageTiling::eOptimal, .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment,
-        });
-        next.depthMemory = allocate(next.depthImage.getMemoryRequirements(), vk::MemoryPropertyFlagBits::eDeviceLocal);
-        next.depthImage.bindMemory(*next.depthMemory, 0);
-        next.depthView = imageView(*next.depthImage, depthFormat, vk::ImageAspectFlagBits::eDepth);
+        const bool multisampled = samples != vk::SampleCountFlagBits::e1;
+        if (multisampled) {
+            next.color = createAttachment(extent, format.format, vk::ImageUsageFlagBits::eColorAttachment,
+                                          vk::ImageAspectFlagBits::eColor);
+        }
+        next.depth = createAttachment(extent, depthFormat, vk::ImageUsageFlagBits::eDepthStencilAttachment,
+                                      vk::ImageAspectFlagBits::eDepth);
         const auto images = next.handle.getImages();
         next.images.reserve(images.size());
         for (const auto image : images) {
             auto view = imageView(image, format.format, vk::ImageAspectFlagBits::eColor);
-            const std::array views{*view, *next.depthView};
+            const std::array views{multisampled ? *next.color.view : *view, *next.depth.view, *view};
             auto framebuffer = device.createFramebuffer({.renderPass = *renderPass,
-                .attachmentCount = static_cast<std::uint32_t>(views.size()), .pAttachments = views.data(),
+                .attachmentCount = multisampled ? 3u : 2u, .pAttachments = views.data(),
                 .width = extent.width, .height = extent.height, .layers = 1});
             next.images.push_back({std::move(view), std::move(framebuffer), device.createSemaphore({})});
         }
@@ -628,19 +761,25 @@ struct Renderer::Impl {
         const float height = static_cast<float>(extent.height);
         const SceneParams scene{frame.projection * frame.view, glm::inverse(frame.view)[3],
             glm::vec4(glm::normalize(Terrain::sunDirection), 1.0f / surfaceMaterial::tileMeters), skyColor};
+        const auto terrainDraws = terrainLod.select(scene.viewProjection, {width, height},
+                                                    glm::vec3(scene.eyePosition), glm::vec3(frame.chassis[3]));
 
         command.reset();
         command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
         command.beginRenderPass({.renderPass = *renderPass, .framebuffer = *image.framebuffer, .renderArea = area,
             .clearValueCount = static_cast<std::uint32_t>(clear.size()), .pClearValues = clear.data()}, vk::SubpassContents::eInline);
-        command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
         command.setViewport(0, vk::Viewport{.width = width, .height = height, .maxDepth = 1.0f});
         command.setScissor(0, area);
-        command.pushConstants<SceneParams>(*layout, sceneStages, 0, scene);
-        command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 0, *surfaceDescriptor, {});
-        command.bindVertexBuffers(0, *geometry.handle, vk::DeviceSize{0});
-        command.bindIndexBuffer(*geometry.handle, indexOffset, vk::IndexType::eUint16);
-        command.drawIndexed(indexCount, 1, 0, 0, 0);
+        if (!terrainDraws.empty()) {
+            command.bindPipeline(vk::PipelineBindPoint::eGraphics, *pipeline);
+            command.pushConstants<SceneParams>(*layout, sceneStages, 0, scene);
+            command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *layout, 0, *surfaceDescriptor, {});
+            command.bindVertexBuffers(0, *geometry.handle, vk::DeviceSize{0});
+            command.bindIndexBuffer(*geometry.handle, indexOffset, vk::IndexType::eUint16);
+            for (const auto& tile : terrainDraws) {
+                command.drawIndexed(tile.indexCount, 1, tile.firstIndex, tile.vertexOffset, 0);
+            }
+        }
 
         command.bindPipeline(vk::PipelineBindPoint::eGraphics, *roverPipeline);
         command.bindVertexBuffers(0, *roverGeometry.handle, vk::DeviceSize{0});
@@ -651,7 +790,7 @@ struct Renderer::Impl {
                 const auto& transform = part.transform == 0 ? frame.chassis : frame.wheelTransforms[part.transform - 1];
                 const auto worldToPart = glm::inverse(transform);
                 const RoverSceneParams roverScene{scene.viewProjection * transform, worldToPart * scene.eyePosition,
-                    worldToPart * glm::vec4(glm::vec3(scene.sunAndScale), 0.0f), worldToPart * frame.chassis[1]};
+                    worldToPart * glm::vec4(glm::vec3(scene.sunAndScale), 0.0f), worldToPart * worldUp};
                 command.pushConstants<RoverSceneParams>(*roverLayout, sceneStages, 0, roverScene);
                 activeTransform = part.transform;
             }
