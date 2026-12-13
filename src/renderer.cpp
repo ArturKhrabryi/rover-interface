@@ -1,5 +1,6 @@
 #include "renderer.hpp"
-#include "hud.hpp"
+#include "hud_render.hpp"
+#include "rover_frame.hpp"
 #include "rover_model.hpp"
 #include "surface_material.hpp"
 #include "terrain.hpp"
@@ -35,7 +36,6 @@
 namespace {
 constexpr auto noTimeout = std::numeric_limits<std::uint64_t>::max();
 constexpr const char* swapchainExtension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-constexpr std::size_t hudVertexCapacity = 5'120;
 constexpr glm::vec4 skyColor{0.40f, 0.262f, 0.202f, 1.0f};
 constexpr glm::vec4 worldUp{0.0f, 1.0f, 0.0f, 0.0f};
 constexpr auto hostMemory = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -284,8 +284,8 @@ struct Renderer::Impl {
         roverLayout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*textureLayout,
             .pushConstantRangeCount = 1, .pPushConstantRanges = &roverScene});
         hudLayout = device.createPipelineLayout({.setLayoutCount = 1, .pSetLayouts = &*textureLayout});
-        hudVertices.reserve(hudVertexCapacity);
-        constexpr auto bufferSize = hudVertexCapacity * sizeof(hud::Vertex);
+        hudVertices.reserve(hud::vertexCapacity);
+        constexpr auto bufferSize = hud::vertexCapacity * sizeof(hud::Vertex);
         hudGeometry = createBuffer(bufferSize, vk::BufferUsageFlagBits::eVertexBuffer, hostMemory);
         hudMapped.emplace(hudGeometry.memory, bufferSize);
     }
@@ -782,11 +782,15 @@ struct Renderer::Impl {
         command.bindVertexBuffers(0, *roverGeometry.handle, vk::DeviceSize{0});
         command.bindIndexBuffer(*roverGeometry.handle, roverIndexOffset, vk::IndexType::eUint32);
         std::optional<std::uint32_t> activeTransform;
+        constexpr auto runningGearPartCount = roverWheelCount + roverSuspensionPartCount;
+        constexpr auto armEnd = runningGearPartCount + roverArmJointCount;
         for (const auto& part : roverParts) {
             if (part.transform != activeTransform) {
                 const auto& partToWorld = part.transform == 0 ? frame.chassis
                     : part.transform <= roverWheelCount ? frame.wheelTransforms[part.transform - 1]
-                                                        : frame.suspensionTransforms[part.transform - 1 - roverWheelCount];
+                    : part.transform <= runningGearPartCount ? frame.suspensionTransforms[part.transform - 1 - roverWheelCount]
+                    : part.transform <= armEnd ? frame.armTransforms[part.transform - 1 - runningGearPartCount]
+                                               : frame.mastTransforms[part.transform - 1 - armEnd];
                 const auto worldToPart = glm::inverse(partToWorld);
                 const RoverSceneParams roverScene{scene.viewProjection * partToWorld, worldToPart * scene.eyePosition,
                     worldToPart * glm::vec4(glm::vec3(scene.sunAndScale), 0.0f), worldToPart * worldUp};
@@ -820,7 +824,7 @@ struct Renderer::Impl {
             const auto extent = swapchain->extent;
             hud::build(hudVertices, {static_cast<float>(extent.width), static_cast<float>(extent.height)},
                        frame.telemetry, controls);
-            if (hudVertices.size() > hudVertexCapacity) {
+            if (hudVertices.size() > hud::vertexCapacity) {
                 throw std::runtime_error("HUD vertex buffer capacity exceeded");
             }
             std::memcpy(hudMapped->data(), hudVertices.data(), hudVertices.size() * sizeof(hud::Vertex));

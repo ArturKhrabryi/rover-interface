@@ -8,6 +8,7 @@ import tempfile
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 
 # Blender's front is -Y for this asset. The simulator uses Y up and -Z front.
@@ -17,6 +18,10 @@ SUSPENSION_MESH = "suspension"
 ROCKER_TRANSFORM = 7
 BOGIE_TRANSFORM = 9
 KNUCKLE_TRANSFORM = 11
+ARM_TRANSFORM = 15
+ARM_JOINTS = ("arm.003", "arm.002", "arm", "arm.004", "turret_obj")
+MAST_TRANSFORM = ARM_TRANSFORM + len(ARM_JOINTS)
+MAST_JOINTS = ("top", "Cylinder.002")
 STEERING_AXIS_X = 1.062
 
 
@@ -29,11 +34,97 @@ def deploy_mast(scene):
     scene.frame_set(round(3 * scene.render.fps / scene.render.fps_base))
 
 
+def bake_arm(scene, depsgraph, ground):
+    joints = [scene.objects[name] for name in ARM_JOINTS]
+    for parent, joint in zip(joints, joints[1:]):
+        if joint.parent != parent:
+            raise ValueError(f"{joint.name} must be a child of {parent.name}")
+    for joint in joints:
+        animation = joint.animation_data
+        strip = animation.nla_tracks[joint.name + "Action"].strips[0]
+        animation.action = strip.action
+        animation.action_slot = strip.action_slot
+        animation.use_nla = False
+
+    def joint_matrices():
+        matrices = TO_ROVER @ np.array([np.array(joint.evaluated_get(depsgraph).matrix_world) for joint in joints])
+        matrices[:, 1, 3] -= ground
+        return matrices
+
+    fps = scene.render.fps / scene.render.fps_base
+    first, last = round(3 * fps), round(7 * fps)
+    scene.frame_set(first)
+    stowed = joint_matrices()
+    pivots = stowed[:, :3, 3]
+    inverse_stowed = np.linalg.inv(stowed)
+    poses = np.empty((last - first + 1, len(joints), 4), dtype="<f4")
+    poses[0] = (1, 0, 0, 0)
+    for frame in range(first + 1, last + 1):
+        scene.frame_set(frame)
+        transforms = joint_matrices() @ inverse_stowed
+        parent = np.eye(4)
+        for index, (joint, pivot, transform) in enumerate(zip(joints, pivots, transforms)):
+            # Remove the parent's motion to get this joint's rotation about its stowed pivot.
+            delta = np.linalg.solve(parent, transform)
+            rotation = delta[:3, :3]
+            if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=0.00002) or
+                    np.linalg.det(rotation) <= 0 or
+                    not np.allclose(rotation @ pivot + delta[:3, 3], pivot, atol=0.00002)):
+                raise ValueError(f"{joint.name} has motion other than rotation at frame {frame}")
+            poses[frame - first, index] = Matrix(rotation).to_quaternion()
+            parent = transform
+    scene.frame_set(first)
+    return pivots.astype("<f4"), (last - first) / fps, poses
+
+
+def articulated_transform(obj):
+    while obj is not None:
+        if obj.name in ARM_JOINTS:
+            return ARM_TRANSFORM + ARM_JOINTS.index(obj.name)
+        if obj.name in MAST_JOINTS:
+            return MAST_TRANSFORM + MAST_JOINTS.index(obj.name)
+        obj = obj.parent
+    return 0
+
+
+def mast_pivots(scene, depsgraph, ground):
+    yaw, pitch = (scene.objects[name] for name in MAST_JOINTS)
+    if pitch.parent != yaw or articulated_transform(scene.objects["NavCams"]) != MAST_TRANSFORM + 1:
+        raise ValueError("Expected NavCams on the tilting mast head")
+    pivots = np.array([(TO_ROVER @ np.array(obj.evaluated_get(depsgraph).matrix_world))[:3, 3]
+                       for obj in (yaw, pitch)])
+    pivots[:, 1] -= ground
+    return pivots.astype("<f4")
+
+
 def positions(obj, mesh):
     local = np.empty((len(mesh.vertices), 3), dtype=np.float32)
     mesh.vertices.foreach_get("co", local.ravel())
     transform = TO_ROVER @ np.array(obj.matrix_world)
     return local @ transform[:3, :3].T + transform[:3, 3], transform[:3, :3]
+
+
+def watson_camera(scene, depsgraph, ground):
+    obj = scene.objects["WATSON"].evaluated_get(depsgraph)
+    if obj.parent.name != ARM_JOINTS[-1]:
+        raise ValueError("WATSON must be mounted on the arm turret")
+    points, axes = positions(obj, obj.data)
+    faces = [face for face in obj.data.polygons
+             if obj.material_slots[face.material_index].material.name == "glass lens"]
+    if not faces:
+        raise ValueError("Missing WATSON lens")
+    lens = points[sorted({v for face in faces for v in face.vertices})]
+    eye = lens.mean(axis=0)
+    # The glass is tilted relative to its housing. Use its actual outward normal.
+    normal = sum(np.array(face.normal) * face.area for face in faces)
+    forward = np.linalg.solve(axes.T, normal)
+    forward /= np.linalg.norm(forward)
+    up = axes[:, 2] - forward * np.dot(axes[:, 2], forward)
+    up /= np.linalg.norm(up)
+    if not np.isfinite([eye, forward, up]).all() or np.dot(forward, eye - points.mean(axis=0)) <= 0:
+        raise ValueError("Invalid WATSON optical frame")
+    eye[1] -= ground
+    return np.array([eye, forward, up], dtype="<f4")
 
 
 def chassis_geometry(scene, depsgraph):
@@ -201,7 +292,7 @@ def mesh_data(objects, depsgraph, ground, axles):
             elif source.name == SUSPENSION_MESH:
                 transforms = suspension_transforms(points, loop_vertices[loops], axles)
             else:
-                transforms = np.zeros(len(loops), dtype=np.int32)
+                transforms = np.full(len(loops), articulated_transform(source), dtype=np.int32)
             used_loops, triangle_corners = np.unique(loops.ravel(), return_inverse=True)
 
             normals = np.empty((len(mesh.loops), 3), dtype=np.float32)
@@ -288,6 +379,9 @@ def bake(source_path, target_path):
     if not any(obj.name == SUSPENSION_MESH for obj in objects):
         raise ValueError(f"Could not export {SUSPENSION_MESH}")
     ground, eye, axles = chassis_geometry(scene, depsgraph)
+    arm_pivots, arm_duration, arm_poses = bake_arm(scene, depsgraph, ground)
+    watson = watson_camera(scene, depsgraph, ground)
+    mast = mast_pivots(scene, depsgraph, ground)
     vertices, groups, wheels, low, high = mesh_data(objects, depsgraph, ground, axles)
     front = chassis_camera(scene, depsgraph, ground, ("hazcams_front", "hazcams_front_cover"), -1)
     rear = chassis_camera(scene, depsgraph, ground,
@@ -307,15 +401,20 @@ def bake(source_path, target_path):
         draws.append(struct.pack("<4I4f", first_index, packed.size, texture_index, transform, *color))
         first_index += packed.size
 
-    # ROVER004 adds the rocker, bogie and steering pivots after the camera rig.
+    # ROVER007 adds the deployed mast yaw and pitch pivots after the WATSON frame.
     with tempfile.TemporaryDirectory(dir=target_path.parent) as temp_dir:
         temp_path = Path(temp_dir) / target_path.name
         with temp_path.open("wb") as output:
-            output.write(struct.pack("<8s4I9f", b"ROVER004", len(vertices), first_index,
+            output.write(struct.pack("<8s4I9f", b"ROVER007", len(vertices), first_index,
                                      len(draws), len(textures), *eye, *axles.ravel()))
             output.write(wheels.astype("<f4").tobytes())
             output.write(struct.pack("<10f", *front, *rear, *center, radius))
             output.write(suspension_pivots(wheels).tobytes())
+            output.write(arm_pivots.tobytes())
+            output.write(struct.pack("<fI", arm_duration, len(arm_poses)))
+            output.write(arm_poses.tobytes())
+            output.write(watson.tobytes())
+            output.write(mast.tobytes())
             output.write(vertices.tobytes())
             for group in indices:
                 output.write(group.tobytes())

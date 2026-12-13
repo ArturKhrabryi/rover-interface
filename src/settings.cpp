@@ -1,4 +1,5 @@
 #include "settings.hpp"
+#include "paths.hpp"
 #include "terrain.hpp"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <type_traits>
 #include <variant>
 
@@ -84,6 +86,38 @@ std::filesystem::path executableDirectory() {
     return executable.parent_path();
 }
 
+std::optional<float> RadioSettings::cameraSwitch(std::span<const float> axes,
+                                                 std::span<const unsigned char> buttons) const {
+    if (cameraMastButton < 0) {
+        if (cameraAxis >= 0 && std::cmp_less(cameraAxis, axes.size()) && std::isfinite(axes[cameraAxis]))
+            return axes[cameraAxis];
+        return std::nullopt;
+    }
+    if (cameraFrontButton < 0 || cameraRearButton < 0 ||
+        std::cmp_greater_equal(std::max({cameraMastButton, cameraFrontButton, cameraRearButton}), buttons.size()))
+        return std::nullopt;
+    const bool mast = buttons[cameraMastButton];
+    const bool front = buttons[cameraFrontButton];
+    const bool rear = buttons[cameraRearButton];
+    if (mast + front + rear != 1) return std::nullopt;
+    return mast ? -1.0f : rear ? 1.0f : 0.0f;
+}
+
+std::optional<bool> RadioSettings::stopSwitch(std::span<const float> axes,
+                                             std::span<const unsigned char> buttons) const {
+    if (emergencyStopOnButton < 0) {
+        if (std::cmp_less(emergencyStopAxis, axes.size()) && std::isfinite(axes[emergencyStopAxis]))
+            return axes[emergencyStopAxis] > emergencyStopThreshold;
+        return std::nullopt;
+    }
+    // Press takes priority if both positions are reported during a transition.
+    if (std::cmp_greater_equal(emergencyStopOnButton, buttons.size())) return std::nullopt;
+    if (buttons[emergencyStopOnButton]) return true;
+    if (emergencyStopOffButton >= 0 && std::cmp_less(emergencyStopOffButton, buttons.size()) &&
+        buttons[emergencyStopOffButton]) return false;
+    return std::nullopt;
+}
+
 Settings loadSettings(const std::filesystem::path& path) {
     std::ifstream file(path);
     if (!file) configError(path, 0, "Could not open configuration beside the executable");
@@ -93,6 +127,8 @@ Settings loadSettings(const std::filesystem::path& path) {
     auto& radio = settings.radio;
     auto& console = settings.console;
     const float maxEdgeMargin = Terrain::halfSize - std::max(std::abs(Terrain::spawnPosition.x), std::abs(Terrain::spawnPosition.y));
+    // Older ini files specified a common pitch range and a shared Hazcam angle.
+    float legacyPitchLimit = 0.0f, legacyHazardPitch = 0.0f;
     auto fields = std::to_array<Field>({
         {"simulation.frame_rate_hz", &settings.frameRate, positive, 1000},
         {"simulation.max_frame_seconds", &settings.maxFrameSeconds, positive, 1},
@@ -151,9 +187,9 @@ Settings loadSettings(const std::filesystem::path& path) {
         {"camera.max_yaw_rate_rad_s", &camera.maxYawRate, 0},
         {"camera.max_pitch_rate_rad_s", &camera.maxPitchRate, 0},
         {"camera.radio_look_rate_rad_s", &camera.radioLookSpeed, 0},
-        {"camera.pitch_limit_rad", &camera.pitchLimit, 0, belowVertical},
-        {"camera.mast_initial_pitch_rad", &camera.mastInitialPitch, -belowVertical, belowVertical},
-        {"camera.hazard_initial_pitch_rad", &camera.hazardInitialPitch, -belowVertical, belowVertical},
+        {"camera.pitch_limit_rad", &legacyPitchLimit, 0, belowVertical},
+        {"camera.mast_initial_pitch_rad", &camera.mastInitialPitch, CameraSettings::mastMinPitch, CameraSettings::mastMaxPitch},
+        {"camera.hazard_initial_pitch_rad", &legacyHazardPitch, -belowVertical, belowVertical},
         {"camera.debug_initial_pitch_rad", &camera.debugInitialPitch, -belowVertical, belowVertical},
         {"camera.debug_min_pitch_rad", &camera.debugMinPitch, -belowVertical, belowVertical},
         {"camera.debug_max_pitch_rad", &camera.debugMaxPitch, -belowVertical, belowVertical},
@@ -167,6 +203,17 @@ Settings loadSettings(const std::filesystem::path& path) {
         {"radio.look_up_axis", &radio.lookUpAxis, 0},
         {"radio.look_right_axis", &radio.lookRightAxis, 0},
         {"radio.camera_axis", &radio.cameraAxis, 0},
+        {"radio.camera_mast_button", &radio.cameraMastButton, 0},
+        {"radio.camera_front_button", &radio.cameraFrontButton, 0},
+        {"radio.camera_rear_button", &radio.cameraRearButton, 0},
+        {"radio.emergency_stop_off_button", &radio.emergencyStopOffButton, 0},
+        {"radio.emergency_stop_on_button", &radio.emergencyStopOnButton, 0},
+        {"radio.arm_mode_off_button", &radio.armModeOffButton, 0},
+        {"radio.arm_mode_on_button", &radio.armModeOnButton, 0},
+        {"radio.arm_modifier_button", &radio.armModifierButton, 0},
+        {"radio.emergency_stop_axis", &radio.emergencyStopAxis, 0},
+        {"radio.emergency_stop_threshold", &radio.emergencyStopThreshold, 0, belowOne},
+        {"radio.zoom_axis", &radio.zoomAxis, 0},
         {"radio.forward_dead_zone", &radio.forwardDeadZone, 0, belowOne},
         {"radio.steering_dead_zone", &radio.steeringDeadZone, 0, belowOne},
         {"radio.look_dead_zone", &radio.lookDeadZone, 0, belowOne},
@@ -210,6 +257,12 @@ Settings loadSettings(const std::filesystem::path& path) {
     }
     if (file.bad() || !file.eof()) configError(path, 0, "Could not read configuration");
     for (const auto& field : fields) {
+        if (field.key == "camera.pitch_limit_rad" || field.key == "camera.hazard_initial_pitch_rad") continue;
+        // Button groups are optional for older axis-only profiles.
+        if (field.key.starts_with("radio.") && field.key.ends_with("_button")) continue;
+        if (field.key == "radio.camera_axis" && radio.cameraMastButton >= 0) continue;
+        if (field.key == "radio.emergency_stop_axis" || field.key == "radio.emergency_stop_threshold" ||
+            field.key == "radio.zoom_axis") continue;
         if (field.line == 0) configError(path, 0, "Missing setting " + std::string(field.key));
     }
 
@@ -218,6 +271,22 @@ Settings loadSettings(const std::filesystem::path& path) {
         const auto field = std::ranges::find(fields, key, &Field::key);
         configError(path, field->line, std::string(key) + ' ' + std::string(message));
     };
+    const std::array cameraButtons{radio.cameraMastButton, radio.cameraFrontButton, radio.cameraRearButton};
+    if (std::ranges::max(cameraButtons) >= 0) {
+        require(std::ranges::min(cameraButtons) >= 0, "radio.camera_mast_button", "requires all three camera buttons");
+    }
+    require((radio.emergencyStopOffButton >= 0) == (radio.emergencyStopOnButton >= 0),
+            "radio.emergency_stop_on_button", "requires both emergency stop buttons");
+    const std::array armButtons{radio.armModeOffButton, radio.armModeOnButton, radio.armModifierButton};
+    require(std::ranges::max(armButtons) < 0 || std::ranges::min(armButtons) >= 0,
+            "radio.arm_mode_on_button", "requires both SA positions and the SE modifier");
+    const std::array buttons{radio.cameraMastButton, radio.cameraFrontButton, radio.cameraRearButton,
+                             radio.emergencyStopOffButton, radio.emergencyStopOnButton,
+                             radio.armModeOffButton, radio.armModeOnButton, radio.armModifierButton};
+    for (const int button : buttons) {
+        if (button >= 0 && std::ranges::count(buttons, button) > 1)
+            configError(path, 0, "Duplicate radio button " + std::to_string(button));
+    }
     require(physics.gravity > 0.0f || physics.suspensionDamping > 0.0f, "suspension.damping_per_s",
             "must be positive when gravity is zero");
     require(physics.hullTop > physics.hullBottom, "chassis.collision_top_m", "must be above collision_bottom_m");
@@ -225,8 +294,6 @@ Settings loadSettings(const std::filesystem::path& path) {
     require(autopilot.routeResumeAngle <= autopilot.routeReorientAngle, "autopilot.route_resume_angle_rad",
             "must not exceed route_reorient_angle_rad");
     require(camera.farClip > camera.nearClip, "camera.far_clip_m", "must be greater than near_clip_m");
-    require(std::abs(camera.mastInitialPitch) <= camera.pitchLimit, "camera.mast_initial_pitch_rad", "must be within pitch_limit_rad");
-    require(std::abs(camera.hazardInitialPitch) <= camera.pitchLimit, "camera.hazard_initial_pitch_rad", "must be within pitch_limit_rad");
     require(camera.debugMinPitch <= camera.debugMaxPitch, "camera.debug_min_pitch_rad", "must not exceed debug_max_pitch_rad");
     require(camera.debugMinPitch <= camera.debugInitialPitch && camera.debugInitialPitch <= camera.debugMaxPitch,
             "camera.debug_initial_pitch_rad", "must be between debug_min_pitch_rad and debug_max_pitch_rad");

@@ -101,7 +101,8 @@ void Rover::initializePhysics() {
     const glm::mat3 basis{glm::cross(nose, normal), normal, -nose};
     orientation_ = glm::normalize(glm::quat_cast(basis));
 
-    // Start near the normal ride height, with the highest contact supporting a rigid linkage.
+    // Estimate ride height before fitting the links so travel isn't clamped by the terrain's world elevation.
+    position_.y = terrain_.heightAt(position_.x, position_.z) + centerOfMass_.y / normal.y;
     const auto pose = runningGearPose(basis);
     float supportHeight = 0.0f;
     float highestContact = std::numeric_limits<float>::lowest();
@@ -111,8 +112,33 @@ void Rover::initializePhysics() {
         supportHeight += height;
         highestContact = std::max(highestContact, height);
     }
-    position_.y = suspension_ ? highestContact : supportHeight / static_cast<float>(wheels_.size())
-                    + settings_.physics.suspensionDroop * (1.0f - normal.y) / normal.y;
+    position_.y += suspension_ ? highestContact : supportHeight / static_cast<float>(wheels_.size())
+                     + settings_.physics.suspensionDroop * (1.0f - normal.y) / normal.y;
+
+    // Settle height, pitch and roll under load. Keep home and the north heading fixed
+    // between solver steps, without advancing the simulation clock or processing input.
+    const auto& physics = settings_.physics;
+    const float step = 1.0f / physics.stepHz;
+    constexpr float maxSettleSeconds = 8.0f;
+    constexpr float speedTolerance = 0.0002f; // m/s and rad/s
+    float quietSeconds = 0.0f;
+    for (int i = 0; i < maxSettleSeconds * physics.stepHz; ++i) {
+        updatePhysics({}, step);
+        position_.x = Terrain::spawnPosition.x;
+        position_.z = Terrain::spawnPosition.y;
+        orientation_ = glm::normalize(glm::angleAxis(yaw(), up) * orientation_);
+
+        const auto angularVelocity = inverseInertia(glm::mat3_cast(orientation_), physics) * angularMomentum_;
+        if (glm::length(velocity_) < speedTolerance && glm::length(angularVelocity) < speedTolerance) {
+            quietSeconds += step;
+            if (quietSeconds >= 0.2f) break;
+        } else {
+            quietSeconds = 0.0f;
+        }
+    }
+    velocity_ = glm::vec3(0.0f);
+    angularMomentum_ = glm::vec3(0.0f);
+    wheelStates_ = {};
     spawnHeight_ = chassisTransform()[3].y;
 }
 

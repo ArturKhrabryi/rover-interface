@@ -1,10 +1,13 @@
 #pragma once
 
-#include "rover.hpp"
+#include "rover_rig.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
 struct RoverVertex {
@@ -17,7 +20,7 @@ struct RoverPart {
     std::uint32_t firstIndex;
     std::uint32_t indexCount;
     std::uint32_t texture;
-    // Chassis, six wheels, then rockers, bogies and steering knuckles.
+    // Chassis, wheels, suspension, arm joints, then mast yaw and pitch.
     std::uint32_t transform;
     glm::vec4 colorAndRoughness;
 };
@@ -34,6 +37,7 @@ struct RoverModel {
     std::optional<RoverWheels> wheels;
     RoverCameraRig cameras;
     std::optional<RoverSuspensionRig> suspension;
+    std::optional<RoverArmRig> arm;
     std::vector<RoverVertex> vertices;
     std::vector<std::uint32_t> indices;
     std::vector<RoverPart> parts;

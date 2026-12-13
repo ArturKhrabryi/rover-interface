@@ -1,5 +1,5 @@
 #include "surface_material.hpp"
-#include "settings.hpp"
+#include "paths.hpp"
 
 #include <algorithm>
 #include <array>

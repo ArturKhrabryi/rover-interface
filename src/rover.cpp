@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <stdexcept>
 #include <utility>
 
 #include <glm/common.hpp>
@@ -17,6 +18,9 @@ namespace {
 constexpr float fullCircle = 2.0f * std::numbers::pi_v<float>;
 constexpr float quarterTurn = fullCircle * 0.25f;
 constexpr float brakingTurnShare = 0.45f;
+constexpr float finishBrakeShare = 0.6f;
+constexpr float maxCorrectionDistance = 1.0f;
+constexpr float maxCorrectionSpeed = 0.3f;
 constexpr glm::vec3 worldUp{0.0f, 1.0f, 0.0f};
 
 glm::vec2 forwardAt(float yaw) { return {std::sin(yaw), -std::cos(yaw)}; }
@@ -48,7 +52,17 @@ float verticalFov(const CameraSettings& settings) {
 
 glm::vec2 cameraPitchLimits(RoverCamera camera, const CameraSettings& settings) {
     if (camera == RoverCamera::debug) return {settings.debugMinPitch, settings.debugMaxPitch};
-    return {-settings.pitchLimit, settings.pitchLimit};
+    return {CameraSettings::mastMinPitch, CameraSettings::mastMaxPitch};
+}
+
+float clampMastYaw(float angle) {
+    return std::clamp(angle, -CameraSettings::mastYawLimit, CameraSettings::mastYawLimit);
+}
+
+float mastAzimuth(float bearing, float current) {
+    // Only the two degrees directly aft can be reached from either stop.
+    const float nearest = current + std::remainder(bearing - current, fullCircle);
+    return std::abs(nearest) <= CameraSettings::mastYawLimit ? nearest : std::remainder(bearing, fullCircle);
 }
 
 float approach(float current, float target, float step) {
@@ -79,10 +93,13 @@ float availableDistance(glm::vec2 origin, glm::vec2 direction, float distance, f
 }
 }
 
-glm::mat4 Rover::projection(float aspect) const {
+glm::mat4 Rover::projection(float aspect, RoverCamera active) const {
     const auto& camera = settings_.camera;
-    auto projection = glm::perspectiveRH_ZO(verticalFov(camera), aspect, camera.nearClip, camera.farClip);
-    projection[1][1] *= -1.0f;
+    const float nearClip = active == RoverCamera::watson ? std::min(camera.nearClip, 0.01f) : camera.nearClip;
+    auto projection = glm::perspectiveRH_ZO(verticalFov(camera), aspect, nearClip, camera.farClip);
+    const float zoom = cameraLooks_[static_cast<std::size_t>(active)].zoom;
+    projection[0][0] *= zoom;
+    projection[1][1] *= -zoom;
     return projection;
 }
 
@@ -125,12 +142,15 @@ std::optional<glm::vec2> pickTerrain(const Terrain& terrain, const glm::mat4& vi
 }
 
 Rover::Rover(const Terrain& terrain, const RoverSettings& settings, RoverChassis chassis,
-             std::optional<RoverWheels> wheels, RoverCameraRig cameras, std::optional<RoverSuspensionRig> suspension)
+             std::optional<RoverWheels> wheels, RoverCameraRig cameras, std::optional<RoverSuspensionRig> suspension,
+             std::optional<RoverArmRig> arm)
     : terrain_(terrain), settings_(settings), chassis_(chassis), wheels_(wheels ? *wheels : wheelsFromAxles(chassis)),
-      cameras_(cameras), suspension_(suspension), cameraLooks_{CameraLook{.angles = {0.0f, settings.camera.mastInitialPitch}},
-                                     CameraLook{.angles = {0.0f, settings.camera.hazardInitialPitch}},
-                                     CameraLook{.angles = {0.0f, settings.camera.hazardInitialPitch}},
-                                     CameraLook{.angles = {0.0f, settings.camera.debugInitialPitch}}},
+      cameras_(cameras), suspension_(suspension), arm_(std::move(arm)),
+      cameraLooks_{CameraLook{.angles = {0.0f, settings.camera.mastInitialPitch}},
+                   CameraLook{.angles = {glm::radians(10.0f), glm::radians(-28.0f)}}, // Right front Hazcam
+                   CameraLook{.angles = {0.0f, glm::radians(-45.0f)}},
+                   CameraLook{.angles = {0.0f, settings.camera.debugInitialPitch}},
+                   CameraLook{.angles = {0.0f, 0.0f}}},
       centerOfMass_(0.0f, settings.physics.centerOfMassHeight,
                     (chassis.axles[0].y + chassis.axles[1].y + chassis.axles[2].y) / 3.0f) {
     initializePhysics();
@@ -138,83 +158,399 @@ Rover::Rover(const Terrain& terrain, const RoverSettings& settings, RoverChassis
 
 float Rover::mapLimit() const { return Terrain::halfSize - settings_.physics.mapEdgeMargin; }
 
-void Rover::start(RoverOrder order, RoverCamera camera) {
-    if (order.kind == OrderKind::tilt) {
-        begin(order);
-        return;
-    }
-    const bool isPoint = order.kind == OrderKind::point;
-    const bool alignMast = isPoint && camera == RoverCamera::mast;
-    if (order.kind == OrderKind::stop) {
-        auto& look = cameraLooks_[static_cast<std::size_t>(camera)];
-        look.target = look.angles;
-        look.rate = glm::vec2(0.0f);
-    }
-    if (alignViewWithRoute_ || alignMast) {
-        auto& mast = cameraLooks_.front();
-        mast.target.x = mast.angles.x;
-        mast.rate.x = 0.0f;
-    }
-    alignViewWithRoute_ = alignMast;
-    const float limit = mapLimit();
-    destination_ = isPoint ? std::optional(glm::clamp(order.point, -limit, limit)) : std::nullopt;
-    moveAxis_.reset();
-    remainingTurn_ = 0.0f;
+void Rover::resetPointPlan() {
     pointRoute_ = {};
     pointAction_ = PointAction::plan;
     pointReplans_ = 0;
     pointFailures_.fill(false);
-    if (isPoint) {
+}
+
+bool Rover::setSpeedLimit(float speed) {
+    if (!(speed > 0.0f && speed <= maxSpeed())) return false;
+    speedLimit_ = speed;
+    // A correction reads the live limit every tick and has no speed profile to rebuild.
+    if (destination_ && !moveAxis_ && pointAction_ != PointAction::reverseCorrection &&
+        pointAction_ != PointAction::brakeForCorrection) resetPointPlan();
+    return true;
+}
+
+void Rover::emergencyStop() {
+    // Cancel automatic orders and hold the joints once, then let tire forces brake the chassis.
+    if (!emergencyLocked()) {
+        start({.kind = OrderKind::stop});
         pending_.reset();
-        motion_ = RoverMotion::moving;
-    } else {
-        pending_ = order;
+        motion_ = atRest() ? RoverMotion::idle : RoverMotion::braking;
+    }
+    armSwitchStable_.reset();
+    armSwitchCandidate_.reset();
+    emergency_ = EmergencyState::active;
+}
+
+bool Rover::resetEmergencyStop() {
+    if (stopSwitchActive_) return false;
+    if (emergencyLocked()) emergency_ = atRest() ? EmergencyState::off : EmergencyState::releasing;
+    return true;
+}
+
+void Rover::updateStopSwitch(std::optional<bool> active) {
+    const bool wasActive = stopSwitchActive_;
+    stopSwitchActive_ = active.value_or(false);
+    if (stopSwitchActive_) emergencyStop();
+    // Only a measured falling edge releases the latch. A lost radio is not a release.
+    else if (active.has_value() && wasActive) resetEmergencyStop();
+}
+
+bool Rover::pause(bool paused) {
+    if (paused == paused_ || (!destination_ && motion_ != RoverMotion::turning &&
+        (!pending_ || pending_->kind == OrderKind::stop))) return false;
+    paused_ = paused;
+    if (!paused && destination_ && !moveAxis_) resetPointPlan();
+    return true;
+}
+
+void Rover::selectPoint(glm::vec2 point, bool append, RoverCamera camera) {
+    if (driveLocked()) return;
+    if (!append) {
+        start({.kind = OrderKind::point, .point = point}, camera);
+        return;
+    }
+    appendPoint(point);
+    if (!destination_ || moveAxis_) startRoute(camera);
+}
+
+RoverOrderResult Rover::appendPoint(glm::vec2 point) {
+    if (emergencyLocked()) return RoverOrderResult::emergencyLocked;
+    route_.push_back(glm::clamp(point, -mapLimit(), mapLimit()));
+    return RoverOrderResult::accepted;
+}
+
+void Rover::clearRoute() {
+    if (destination_ && !moveAxis_) {
+        finishDrive();
+        paused_ = false;
+        pending_ = RoverOrder{};
         motion_ = RoverMotion::braking;
     }
+    route_.clear();
+    routeIndex_ = 0;
+    routeFailed_ = false;
+}
+
+RoverOrderResult Rover::startRoute(RoverCamera camera) {
+    if (emergencyLocked()) return RoverOrderResult::emergencyLocked;
+    if (route_.empty()) return RoverOrderResult::emptyRoute;
+    if (driveLocked()) return RoverOrderResult::armNotStowed;
+    routeIndex_ = 0;
+    paused_ = routeFailed_ = false;
+    destination_ = route_.front();
+    pointCorrectionUsed_ = false;
+    moveAxis_.reset();
+    pending_.reset();
+    remainingTurn_ = 0.0f;
+    resetPointPlan();
+    motion_ = RoverMotion::moving;
+    alignViewWithRoute_ = camera == RoverCamera::mast && !trackTarget_ && !mastAim_;
+    return RoverOrderResult::accepted;
+}
+
+RoverOrderResult Rover::start(RoverOrder order, RoverCamera camera) {
+    if (emergencyLocked()) {
+        return order.kind == OrderKind::stop ? RoverOrderResult::accepted : RoverOrderResult::emergencyLocked;
+    }
+    if (manualArmActive() && order.kind != OrderKind::stop) return RoverOrderResult::manualArmLocked;
+    if (order.kind == OrderKind::tilt) return commandCamera(RoverCamera::mast, CameraOrder::tilt, order.amount);
+    if (order.kind != OrderKind::stop && driveLocked()) return RoverOrderResult::armNotStowed;
+
+    route_.clear();
+    routeIndex_ = 0;
+    paused_ = routeFailed_ = false;
+    if (order.kind == OrderKind::point) {
+        appendPoint(order.point);
+        return startRoute(camera);
+    }
+    if (order.kind == OrderKind::stop) {
+        suspendManualArm();
+        holdArm();
+        commandCamera(camera, CameraOrder::stop);
+        if (camera != RoverCamera::mast) commandCamera(RoverCamera::mast, CameraOrder::stop);
+    }
+    finishDrive();
+    remainingTurn_ = 0.0f;
+    pending_ = order;
+    motion_ = RoverMotion::braking;
+    return RoverOrderResult::accepted;
+}
+
+bool Rover::atRest() const {
+    const auto& autopilot = settings_.autopilot;
+    return groundSpeed() < autopilot.stopSpeed && std::abs(yawRate()) < autopilot.stopYawRate;
+}
+
+bool Rover::canMoveArm() const {
+    return motion_ == RoverMotion::idle && !pending_ && atRest();
+}
+
+bool Rover::driveLocked() const {
+    return emergencyLocked() || manualArmActive() || armTime_ > 0.0f || armTargetTime_ > 0.0f;
+}
+
+void Rover::holdArm() {
+    armTargetTime_ = armTime_;
+    jointTargets_ = jointAngles_;
+}
+
+RoverOrderResult Rover::commandArm(ArmOrder order, std::size_t joint, float degrees) {
+    if (!arm_) return RoverOrderResult::armUnavailable;
+    if (order == ArmOrder::status) return RoverOrderResult::accepted;
+    if (order == ArmOrder::stop) {
+        suspendManualArm();
+        holdArm();
+        return RoverOrderResult::accepted;
+    }
+    if (emergencyLocked()) return RoverOrderResult::emergencyLocked;
+    if (manualArmActive()) return RoverOrderResult::manualArmLocked;
+    if (!canMoveArm()) return RoverOrderResult::roverMoving;
+    if (order == ArmOrder::joint) {
+        if (armTime_ != arm_->duration || armTargetTime_ != armTime_) return RoverOrderResult::deployFirst;
+        if (joint == 0 || joint > roverArmJointCount) return RoverOrderResult::invalidJoint;
+        const auto& limit = armJointLimits[joint - 1];
+        if (!(degrees >= limit.minimum && degrees <= limit.maximum)) return RoverOrderResult::invalidJoint;
+        jointTargets_[joint - 1] = degrees;
+    } else {
+        jointTargets_.fill(0.0f);
+        armTargetTime_ = order == ArmOrder::stow ? 0.0f : arm_->duration;
+    }
+    armObstacle_ = ArmObstacle::none;
+    return RoverOrderResult::accepted;
+}
+
+RoverArmStatus Rover::armStatus() const {
+    if (!arm_) return {RoverArmState::unavailable, 0.0f};
+    RoverArmStatus result{RoverArmState::stopped, armTime_ / arm_->duration, jointAngles_,
+                          jointAngles_ != jointTargets_, armObstacle_};
+    if (armTime_ < armTargetTime_) result.state = RoverArmState::deploying;
+    else if (armTime_ > armTargetTime_) result.state = RoverArmState::stowing;
+    else if (armTime_ == 0.0f) result.state = RoverArmState::stowed;
+    else if (armTime_ == arm_->duration) result.state = RoverArmState::deployed;
+    return result;
+}
+
+void Rover::aimAtDestination() {
+    const auto goal = *destination_;
+    const glm::vec3 world(goal.x, terrain_.heightAt(goal.x, goal.y), goal.y);
+    const glm::vec3 local(glm::inverse(chassisTransform()) * glm::vec4(world, 1.0f));
+    const auto eye = chassis_.cameraMount;
+    const auto [yawPivot, pitchPivot] = cameras_.mast.value_or(RoverMastRig{eye, eye});
+    // At the requested angles the target must lie on the optical ray.
+    // Its lateral and vertical offsets from the axes equal the lens offsets.
+    const auto offsetAngle = [](float offset, float distance) {
+        return std::asin(std::clamp(offset / std::max(distance, 0.00001f), -1.0f, 1.0f));
+    };
+    const glm::vec2 horizontal(local.x - yawPivot.x, local.z - yawPivot.z);
+    const float range = glm::length(horizontal);
+    const float pan = range > 0.00001f ? bearingTo(horizontal) - offsetAngle(eye.x - yawPivot.x, range)
+                                        : cameraLooks_.front().angles.x;
+    const auto forward = forwardAt(pan);
+    const float depth = glm::dot(horizontal, forward) + pitchPivot.z - yawPivot.z;
+    const float height = local.y - pitchPivot.y;
+    const float tilt = std::atan2(height, depth) - offsetAngle(eye.y - pitchPivot.y, std::hypot(depth, height));
+    mastAim_ = orientation_ * glm::vec3(forward.x * std::cos(tilt), std::sin(tilt), forward.y * std::cos(tilt));
+}
+
+void Rover::CameraLook::setZoom(float value) {
+    if (value == zoomTarget) return;
+    zoomTarget = value;
+    const float distance = std::log2(zoomTarget / zoom);
+    // Keep individual wheel steps responsive and allow more time for large jumps.
+    zoomRemaining = std::max(0.2f, 0.15f * std::abs(distance));
+    // Retain momentum only towards the new target. Limit the starting slope
+    // so the cubic cannot overshoot when the target moves closer.
+    const float maxRate = 3.0f * distance / zoomRemaining;
+    zoomRate = std::clamp(zoomRate, std::min(0.0f, maxRate), std::max(0.0f, maxRate));
+}
+
+void Rover::CameraLook::updateZoom(float seconds) {
+    if (zoom == zoomTarget) return;
+    if (seconds >= zoomRemaining - 0.000001f) {
+        zoom = zoomTarget;
+        zoomRate = zoomRemaining = 0.0f;
+        return;
+    }
+
+    // Advance the remaining cubic Hermite segment in log space. Equal zoom
+    // ratios feel alike, and the final velocity is zero at any frame rate.
+    const float t = seconds / zoomRemaining;
+    const float u = 1.0f - t;
+    const float distance = std::log2(zoomTarget / zoom);
+    const float travel = t * t * (3.0f - 2.0f * t) * distance + t * u * u * zoomRemaining * zoomRate;
+    zoom *= std::exp2(travel);
+    zoomRate = 6.0f * t * u * distance / zoomRemaining + u * (1.0f - 3.0f * t) * zoomRate;
+    zoomRemaining -= seconds;
+}
+
+void Rover::setRadioZoom(std::optional<float> axis) {
+    if (!axis || !std::isfinite(*axis)) {
+        radioZoomAxis_.reset();
+        return;
+    }
+
+    // Ignore small changes since the last accepted sample, but always reach the three reference positions.
+    constexpr float tolerance = 0.005f;
+    float position = std::clamp(*axis, -1.0f, 1.0f);
+    if (std::abs(position) <= tolerance) position = 0.0f;
+    if (std::abs(position) >= 1.0f - tolerance) position = std::copysign(1.0f, position);
+    if (radioZoomAxis_ && std::abs(position - *radioZoomAxis_) < tolerance) return;
+    radioZoomAxis_ = position;
+
+    const float limit = position < 0 ? cameraMinZoom : cameraMaxZoom;
+    const float zoom = std::exp2(std::abs(position) * std::log2(limit));
+    for (auto& look : cameraLooks_) look.setZoom(zoom);
+}
+
+RoverOrderResult Rover::commandCamera(RoverCamera camera, CameraOrder order, float amount) {
+    if (manualArmActive() && order != CameraOrder::stop && order != CameraOrder::zoom)
+        return RoverOrderResult::manualArmLocked;
+    if (emergencyLocked() && camera == RoverCamera::mast && order != CameraOrder::stop && order != CameraOrder::zoom)
+        return RoverOrderResult::emergencyLocked;
+    const auto& settings = settings_.camera;
+    auto& look = cameraLooks_[static_cast<std::size_t>(camera)];
+    if (order == CameraOrder::zoom) {
+        if (radioZoomAxis_) return RoverOrderResult::radioZoomActive;
+        if (!(amount >= cameraMinZoom && amount <= cameraMaxZoom)) return RoverOrderResult::cameraLimited;
+        look.setZoom(amount);
+        return RoverOrderResult::accepted;
+    }
+    if (!radioZoomAxis_) {
+        if (order == CameraOrder::reset) look.setZoom(1.0f);
+        if (order == CameraOrder::stop) look.setZoom(look.zoom);
+    }
+    if (!canRotateCamera(camera)) {
+        if (order != CameraOrder::reset && order != CameraOrder::stop) {
+            return camera == RoverCamera::watson ? RoverOrderResult::watsonFixed : RoverOrderResult::hazcamFixed;
+        }
+        return RoverOrderResult::accepted;
+    }
+    if (order == CameraOrder::heading || order == CameraOrder::target || order == CameraOrder::track) {
+        if (camera != RoverCamera::mast) return RoverOrderResult::mastOnly;
+        if (order == CameraOrder::target && !destination_) return RoverOrderResult::noTarget;
+    }
+    if (camera == RoverCamera::mast) {
+        alignViewWithRoute_ = false;
+        trackTarget_ = false;
+        mastAim_.reset();
+    }
+    const auto limits = cameraPitchLimits(camera, settings);
+    switch (order) {
+    case CameraOrder::pan: {
+        const float requested = look.angles.x + amount;
+        look.target.x = camera == RoverCamera::mast ? clampMastYaw(requested) : requested;
+        if (look.target.x != requested) return RoverOrderResult::cameraLimited;
+        break;
+    }
+    case CameraOrder::tilt: {
+        const float requested = look.angles.y + amount;
+        look.target.y = std::clamp(requested, limits.x, limits.y);
+        if (camera == RoverCamera::mast && look.target.y != requested) return RoverOrderResult::cameraLimited;
+        break;
+    }
+    case CameraOrder::reset:
+        look.target.x = camera == RoverCamera::mast ? 0.0f : look.angles.x - std::remainder(look.angles.x, fullCircle);
+        look.target.y = camera == RoverCamera::debug ? settings.debugInitialPitch : settings.mastInitialPitch;
+        break;
+    case CameraOrder::stop:
+    case CameraOrder::track:
+        look.target = look.angles;
+        look.rate = glm::vec2(0.0f);
+        if (order == CameraOrder::track) trackTarget_ = amount != 0.0f;
+        break;
+    case CameraOrder::heading: {
+        const float pitch = telemetry(camera).cameraPitch;
+        const auto horizontal = forwardAt(amount) * std::cos(pitch);
+        mastAim_ = glm::vec3(horizontal.x, std::sin(pitch), horizontal.y);
+        break;
+    }
+    case CameraOrder::target: aimAtDestination(); break;
+    case CameraOrder::zoom: break;
+    }
+    return RoverOrderResult::accepted;
+}
+
+void Rover::zoomByScroll(RoverCamera camera, double delta) {
+    if (!std::isfinite(delta) || delta == 0.0) return;
+    constexpr double factorPerStep = 1.2;
+    const auto target = cameraLooks_[static_cast<std::size_t>(camera)].zoomTarget;
+    const auto zoom = std::clamp<double>(target * std::pow(factorPerStep, delta), cameraMinZoom, cameraMaxZoom);
+    commandCamera(camera, CameraOrder::zoom, static_cast<float>(zoom));
 }
 
 void Rover::look(RoverCamera camera, glm::vec2 mouseDelta) {
+    if (manualArmActive() || !canRotateCamera(camera) || (emergencyLocked() && camera == RoverCamera::mast)) return;
     const auto& settings = settings_.camera;
     const float maxLead = settings.mouseMaxLead;
-    auto& [angles, target, rate] = cameraLooks_[static_cast<std::size_t>(camera)];
+    auto& look = cameraLooks_[static_cast<std::size_t>(camera)];
+    auto& angles = look.angles;
+    auto& target = look.target;
+    auto& rate = look.rate;
+    if (camera == RoverCamera::mast && mouseDelta != glm::vec2(0.0f)) {
+        trackTarget_ = false;
+        mastAim_.reset();
+    }
     if (mouseDelta.x != 0.0f) {
         if (camera == RoverCamera::mast && alignViewWithRoute_) {
             alignViewWithRoute_ = false;
-            rate.x -= yawRate();
+            rate.x = 0.0f;
         }
-        const float pendingYaw = std::remainder(target.x - angles.x, fullCircle);
+        const float pendingYaw = camera == RoverCamera::mast ? target.x - angles.x
+                                                           : std::remainder(target.x - angles.x, fullCircle);
         target.x = angles.x + std::clamp(pendingYaw + mouseDelta.x * settings.mouseSensitivity, -maxLead, maxLead);
+        if (camera == RoverCamera::mast) target.x = clampMastYaw(target.x);
     }
     const auto limits = cameraPitchLimits(camera, settings);
     target.y = std::clamp(target.y - mouseDelta.y * settings.mouseSensitivity, std::max(limits.x, angles.y - maxLead),
                           std::min(limits.y, angles.y + maxLead));
 }
 
-void Rover::updateLook(RoverCamera camera, RadioSticks radio, float previousYaw, float seconds) {
+void Rover::updateLook(RoverCamera camera, RadioSticks radio, float seconds) {
+    if (!canRotateCamera(camera)) return;
     const auto& settings = settings_.camera;
-    auto& [angles, target, rate] = cameraLooks_[static_cast<std::size_t>(camera)];
-    if (alignViewWithRoute_ && destination_) {
-        // World-space yaw keeps camera aiming independent of chassis rotation.
-        float cameraYaw = previousYaw + angles.x;
+    auto& look = cameraLooks_[static_cast<std::size_t>(camera)];
+    auto& angles = look.angles;
+    auto& target = look.target;
+    auto& rate = look.rate;
+    const bool mast = camera == RoverCamera::mast;
+    if (mast && (radio.lookRight != 0.0f || radio.lookUp != 0.0f)) {
+        mastAim_.reset();
+        trackTarget_ = false;
+    }
+    if (mast && trackTarget_ && destination_) aimAtDestination();
+    const auto limits = cameraPitchLimits(camera, settings);
+    if (mast && mastAim_) {
+        // The motors move in the body frame even when aiming at a world-space target.
+        const auto local = glm::conjugate(orientation_) * *mastAim_;
+        const glm::vec2 horizontal{local.x, local.z};
+        const auto distance = glm::length(horizontal);
+        if (distance > 0.00001f) target.x = mastAzimuth(bearingTo(horizontal), angles.x);
+        target.y = std::clamp(std::atan2(local.y, distance), limits.x, limits.y);
+    } else if (mast && alignViewWithRoute_ && destination_) {
         const auto delta = *destination_ - groundPosition();
-        if (glm::dot(delta, delta) > 0.000001f) {
-            const float bearing = std::atan2(delta.x, -delta.y);
-            const float targetYaw = cameraYaw + std::remainder(bearing - cameraYaw, fullCircle);
-            cameraYaw = moveCameraAxis(cameraYaw, targetYaw, rate.x, settings.maxYawRate, settings.lookAcceleration, seconds);
-        }
-        angles.x = std::remainder(cameraYaw - yaw(), fullCircle);
-        target.x = angles.x;
-    } else if (radio.lookRight != 0.0f) {
-        angles.x = std::remainder(angles.x + radio.lookRight * settings.radioLookSpeed * seconds, fullCircle);
+        if (glm::dot(delta, delta) > 0.000001f) target.x = mastAzimuth(bearingTo(delta) - yaw(), angles.x);
+    }
+    if (radio.lookRight != 0.0f) {
+        const float next = angles.x + radio.lookRight * settings.radioLookSpeed * seconds;
+        angles.x = mast ? clampMastYaw(next) : std::remainder(next, fullCircle);
         target.x = angles.x;
         rate.x = 0.0f;
     } else {
-        const float targetYaw = angles.x + std::remainder(target.x - angles.x, fullCircle);
-        angles.x = std::remainder(moveCameraAxis(angles.x, targetYaw, rate.x, settings.maxYawRate,
-                                                settings.lookAcceleration, seconds), fullCircle);
+        const float next = moveCameraAxis(angles.x, target.x, rate.x, settings.maxYawRate, settings.lookAcceleration, seconds);
+        if (mast) {
+            angles.x = clampMastYaw(next);
+            if (angles.x != next) rate.x = 0.0f;
+        } else {
+            angles.x = std::remainder(next, fullCircle);
+            target.x = angles.x + (target.x - next);
+        }
     }
 
-    const auto limits = cameraPitchLimits(camera, settings);
     if (radio.lookUp != 0.0f) {
         angles.y = std::clamp(angles.y + radio.lookUp * settings.radioLookSpeed * seconds, limits.x, limits.y);
         target.y = angles.y;
@@ -224,6 +560,7 @@ void Rover::updateLook(RoverCamera camera, RadioSticks radio, float previousYaw,
         angles.y = std::clamp(pitch, limits.x, limits.y);
         if (pitch != angles.y) rate.y = 0.0f;
     }
+    if (mast && mastAim_ && !trackTarget_ && angles == target) mastAim_.reset();
 }
 
 glm::mat4 Rover::debugView(const glm::mat4& chassis, glm::vec2 angles, float aspect) const {
@@ -251,73 +588,357 @@ glm::mat4 Rover::debugView(const glm::mat4& chassis, glm::vec2 angles, float asp
     return glm::lookAtRH(eye, target, worldUp);
 }
 
+MastTransforms Rover::mastTransforms(const glm::mat4& chassis, glm::vec2 angles) const {
+    // Older assets have a fixed eye. Rotating about it preserves their view.
+    const auto eye = chassis_.cameraMount;
+    const auto [yawPivot, pitchPivot] = cameras_.mast.value_or(RoverMastRig{eye, eye});
+    const auto yaw = glm::translate(glm::rotate(glm::translate(chassis, yawPivot), -angles.x, worldUp), -yawPivot);
+    const auto head = glm::rotate(glm::translate(yaw, pitchPivot), angles.y, glm::vec3(1, 0, 0));
+    return {yaw, glm::translate(head, -pitchPivot)};
+}
+
+glm::mat4 Rover::mastView(const glm::mat4& head) const {
+    const glm::vec3 eye(head * glm::vec4(chassis_.cameraMount, 1.0f));
+    return glm::lookAtRH(eye, eye - glm::vec3(head[2]), glm::vec3(head[1]));
+}
+
 glm::mat4 Rover::cameraView(const glm::mat4& chassis, RoverCamera camera, float aspect) const {
+    if (camera == RoverCamera::watson) return watsonView(armTransforms(chassis).back());
     const auto angles = cameraLooks_[static_cast<std::size_t>(camera)].angles;
+    if (camera == RoverCamera::mast) return mastView(mastTransforms(chassis, angles).back());
     if (camera == RoverCamera::debug) return debugView(chassis, angles, aspect);
-    if (camera == RoverCamera::mast) {
-        const glm::vec3 eye(chassis * glm::vec4(chassis_.cameraMount, 1.0f));
-        const auto heading = forwardAt(yaw() + angles.x) * std::cos(angles.y);
-        return glm::lookAtRH(eye, eye + glm::vec3(heading.x, std::sin(angles.y), heading.y), worldUp);
-    }
     const bool rear = camera == RoverCamera::rear;
     const auto& mount = rear ? cameras_.rearMount : cameras_.frontMount;
     const glm::vec3 eye(chassis * glm::vec4(mount, 1.0f));
-    const auto heading = forwardAt(angles.x) * ((rear ? -1.0f : 1.0f) * std::cos(angles.y));
-    const glm::vec3 direction(chassis * glm::vec4(heading.x, std::sin(angles.y), heading.y, 0.0f));
-    return glm::lookAtRH(eye, eye + direction, glm::vec3(chassis[1]));
+    const glm::mat3 body(chassis);
+    const auto heading = forwardAt(angles.x) * (rear ? -1.0f : 1.0f);
+    const auto horizontal = body * glm::vec3(heading.x, 0.0f, heading.y);
+    const auto direction = horizontal * std::cos(angles.y) + body[1] * std::sin(angles.y);
+    const auto up = body[1] * std::cos(angles.y) - horizontal * std::sin(angles.y);
+    return glm::lookAtRH(eye, eye + direction, up);
 }
 
 glm::mat4 Rover::view(RoverCamera camera, float aspect) const {
     return cameraView(chassisTransform(), camera, aspect);
 }
 
+glm::mat4 Rover::watsonView(const glm::mat4& turret) const {
+    if (!hasWatson()) throw std::invalid_argument("No WATSON camera on this rover model");
+    const auto& camera = *arm_->watson;
+    const glm::vec3 eye(turret * glm::vec4(camera.eye, 1.0f));
+    const glm::mat3 rotation(turret);
+    return glm::lookAtRH(eye, eye + rotation * camera.forward, rotation * camera.up);
+}
+
+std::array<glm::mat4, roverArmJointCount> Rover::armTransforms(const glm::mat4& chassis) const {
+    std::array<glm::mat4, roverArmJointCount> transforms;
+    if (!arm_ || armTime_ == 0.0f) {
+        transforms.fill(chassis);
+        return transforms;
+    }
+
+    const std::size_t last = arm_->poses.size() - 1;
+    const double sample = static_cast<double>(armTime_) / arm_->duration * last;
+    const std::size_t first = std::min(static_cast<std::size_t>(sample), last - 1);
+    const float fraction = static_cast<float>(sample - first);
+    auto parent = chassis;
+    for (std::size_t joint = 0; joint < roverArmJointCount; ++joint) {
+        const auto rotation = glm::normalize(glm::slerp(arm_->poses[first][joint], arm_->poses[first + 1][joint], fraction));
+        auto delta = glm::mat4_cast(rotation);
+        if (jointAngles_[joint] != 0.0f) {
+            // The final clip rotations encode the five hinge axes in the stowed frame.
+            const auto axis = glm::axis(arm_->poses.back()[joint]);
+            delta = glm::rotate(delta, glm::radians(jointAngles_[joint]), axis);
+        }
+        const auto pivot = arm_->pivots[joint];
+        delta[3] = {pivot - glm::mat3(delta) * pivot, 1.0f};
+        parent *= delta;
+        transforms[joint] = parent;
+    }
+    return transforms;
+}
+
+ArmObstacle Rover::armObstacle() const {
+    const auto links = armTransforms(glm::mat4(1.0f));
+    const auto chassis = chassisTransform();
+    const auto& physics = settings_.physics;
+    constexpr float clearance = 0.035f;
+    // The stow clip nests the arm inside the simplified body envelopes.
+    // Always check terrain and wheels. All joint offsets, including
+    // the return to home before stowing, must also clear the body.
+    const bool checkBody = armTime_ == arm_->duration;
+    const auto gear = runningGearPose(glm::mat3(chassis));
+    const auto touchesWheel = [&](glm::vec3 local) {
+        constexpr float halfWidth = 0.18f; // Includes the protruding hubs.
+        for (std::size_t i = 0; i < wheels_.size(); ++i) {
+            const auto& hub = gear.hubs[i];
+            const float radius = wheels_[i].radius + clearance;
+            const auto delta = local - glm::vec3(hub[3]);
+            if (std::abs(delta.y) > radius) continue;
+            const auto axial = glm::dot(delta, glm::vec3(hub[0]));
+            if (std::abs(axial) <= halfWidth + clearance &&
+                glm::dot(delta, delta) - axial * axial <= radius * radius) return true;
+        }
+        return false;
+    };
+    for (std::size_t link = 0; link < links.size(); ++link) {
+        for (const auto& point : arm_->contactPoints[link]) {
+            const glm::vec3 local(links[link] * glm::vec4(point, 1.0f));
+            const glm::vec3 world(chassis * glm::vec4(local, 1.0f));
+            if (world.y <= terrain_.heightAt(world.x, world.z) + clearance) return ArmObstacle::terrain;
+            if (touchesWheel(local)) return ArmObstacle::body;
+            if (!checkBody) continue;
+
+            // Model-space bounds of the body, front instruments and mast.
+            // The body ends behind the front axle to leave room for the shoulder.
+            const auto inside = [&](glm::vec3 low, glm::vec3 high) {
+                return glm::all(glm::greaterThanEqual(local, low - clearance)) &&
+                       glm::all(glm::lessThanEqual(local, high + clearance));
+            };
+            if (inside({-physics.hullHalfWidth, physics.hullBottom, -0.90f},
+                       {physics.hullHalfWidth, physics.hullTop, chassis_.axles.back().y}) ||
+                inside({-0.25f, 0.62f, -1.07f}, {0.31f, 1.40f, -0.56f}) ||
+                inside({0.40f, 0.68f, -1.23f}, {0.57f, 0.93f, -0.85f}) ||
+                inside({0.42f, 1.17f, -0.94f}, {0.79f, 1.70f, -0.53f}) ||
+                inside({0.22f, 1.69f, -1.06f}, {0.90f, 2.24f, -0.37f})) {
+                return ArmObstacle::body;
+            }
+        }
+    }
+    return ArmObstacle::none;
+}
+
+void Rover::suspendManualArm() {
+    if (!manualArmActive()) return;
+    holdArm();
+    manualArm_ = ManualArm::held;
+    jointLimits_ = 0;
+}
+
+void Rover::sampleArmMode(DriveMode mode, const RadioSticks& radio, float seconds) {
+    armModifier_ = radio.armModifier;
+    if (mode != DriveMode::manual || !radio.armControls || emergencyLocked() || !hasWatson()) {
+        suspendManualArm();
+        armSwitchStable_.reset();
+        armSwitchCandidate_.reset();
+        return;
+    }
+    if (!radio.focused && manualArm_ == ManualArm::active) {
+        holdArm();
+        manualArm_ = ManualArm::centering;
+        jointLimits_ = 0;
+    }
+
+    // Only a stable edge can move the arm. Startup, reconnect and reset establish a baseline.
+    if (armSwitchCandidate_ != radio.armSwitch) {
+        armSwitchCandidate_ = radio.armSwitch;
+        armSwitchSeconds_ = 0;
+        return;
+    }
+    if (!radio.armSwitch || armSwitchStable_ == radio.armSwitch) return;
+    armSwitchSeconds_ += seconds;
+    if (armSwitchSeconds_ < 0.030f) return;
+    const bool first = !armSwitchStable_.has_value();
+    armSwitchStable_ = radio.armSwitch;
+    if (first || (!*radio.armSwitch && !manualArmActive())) return;
+    if (!radio.focused) {
+        suspendManualArm();
+        return;
+    }
+
+    jointLimits_ = 0;
+    armObstacle_ = ArmObstacle::none;
+    if (*radio.armSwitch) {
+        if (!manualArmActive()) start({.kind = OrderKind::stop});
+        holdArm();
+        manualArm_ = ManualArm::braking;
+    } else {
+        jointTargets_.fill(0.0f);
+        armTargetTime_ = 0.0f;
+        manualArm_ = ManualArm::stowing;
+    }
+}
+
+void Rover::updateArm(float seconds, const RadioSticks& radio) {
+    if (!canMoveArm()) return;
+    if (manualArm_ == ManualArm::braking) {
+        armTargetTime_ = arm_->duration;
+        manualArm_ = ManualArm::deploying;
+    }
+    if (manualArm_ == ManualArm::deploying && armTime_ == arm_->duration)
+        manualArm_ = ManualArm::centering;
+    if (manualArm_ == ManualArm::centering && radio.focused && radio.forward == 0 && radio.turn == 0 &&
+        radio.lookUp == 0 && radio.lookRight == 0) manualArm_ = ManualArm::active;
+    if (manualArm_ == ManualArm::stowing && armTime_ == 0) manualArm_ = ManualArm::off;
+    const bool jogging = manualArm_ == ManualArm::active;
+    if (!jogging && armTime_ == armTargetTime_ && jointAngles_ == jointTargets_) return;
+    // Bound the sweep even with a low configured physics frequency.
+    constexpr float jointDegreesPerSecond = 30.0f;
+    const int steps = static_cast<int>(std::ceil(seconds * 120.0f));
+    const float step = seconds / steps;
+    for (int i = 0; i < steps; ++i) {
+        const auto previousAngles = jointAngles_;
+        const auto previousTime = armTime_;
+        if (jogging) {
+            // Targets cover one substep only. Releasing a stick or switching SE leaves no queued motion.
+            const JointAngles rates{-radio.turn, -radio.forward, radio.lookUp,
+                                    armModifier_ ? 0.0f : radio.lookRight, armModifier_ ? radio.lookRight : 0.0f};
+            jointLimits_ = 0;
+            for (std::size_t j = 0; j < rates.size(); ++j) {
+                const auto& limit = armJointLimits[j];
+                const float target = jointAngles_[j] + rates[j] * step * jointDegreesPerSecond;
+                jointTargets_[j] = std::clamp(target, limit.minimum, limit.maximum);
+                if (jointTargets_[j] != target) jointLimits_ |= 1u << j;
+            }
+            if (jointTargets_ == jointAngles_) return;
+        }
+        if (jointAngles_ != jointTargets_) {
+            for (std::size_t j = 0; j < jointAngles_.size(); ++j) {
+                jointAngles_[j] = approach(jointAngles_[j], jointTargets_[j], step * jointDegreesPerSecond);
+            }
+        } else {
+            armTime_ = approach(armTime_, armTargetTime_, step);
+        }
+        armObstacle_ = armObstacle();
+        if (armObstacle_ != ArmObstacle::none) {
+            jointAngles_ = previousAngles;
+            armTime_ = previousTime;
+            holdArm();
+            if (manualArmActive() && !jogging) suspendManualArm();
+            return;
+        }
+    }
+}
+
 RoverFrame Rover::update(DriveMode mode, RadioSticks radio, float seconds, RoverCamera camera, float aspect) {
+    sampleArmMode(mode, radio, seconds);
+    const bool armFrame = manualArmActive();
     const float previousSpeed = groundSpeed();
-    const bool manual = mode == DriveMode::manual;
+    const bool manual = mode == DriveMode::manual && !armFrame;
+    if (!manual || motion_ != RoverMotion::idle || driveLocked()) {
+        manualDrive_ = ManualDrive::normal;
+    } else if (seconds > 0.0f) {
+        // A brief return to centre can fall between two physics ticks.
+        sampleManualDrive(radio);
+    }
     const bool mast = camera == RoverCamera::mast;
     if (alignViewWithRoute_ && (mode != DriveMode::point || !mast || radio.lookRight != 0.0f)) {
         alignViewWithRoute_ = false;
         cameraLooks_.front().rate.x = 0.0f;
+        cameraLooks_.front().target.x = cameraLooks_.front().angles.x;
     }
     if (seconds > 0.0f) {
-        const float maxPhysicsStep = 1.0f / settings_.physics.stepHz;
-        const auto steps = static_cast<int>(std::ceil(seconds / maxPhysicsStep));
-        const float step = seconds / static_cast<float>(steps);
+        for (auto& look : cameraLooks_) look.updateZoom(seconds);
+        // Carry fractional ticks across rendered frames, including frames faster than physics.
+        pendingPhysicsSteps_ += static_cast<double>(seconds) * settings_.physics.stepHz;
+        const auto steps = static_cast<int>(pendingPhysicsSteps_);
+        pendingPhysicsSteps_ -= steps;
+        const float step = 1.0f / settings_.physics.stepHz;
         for (int index = 0; index < steps; ++index) {
+            if (emergencyLocked()) {
+                updatePhysics(DriveInput{}, step);
+                motion_ = atRest() ? RoverMotion::idle : RoverMotion::braking;
+                if (emergency_ == EmergencyState::releasing && motion_ == RoverMotion::idle)
+                    emergency_ = EmergencyState::off;
+                if (!mast && !armFrame) updateLook(camera, radio, step);
+                continue;
+            }
             const float previousYaw = yaw();
             const bool holdMast = mast && pending_ && pending_->kind == OrderKind::stop;
-            const auto input = manual && motion_ == RoverMotion::idle ? manualInput(radio) : automaticInput(step);
+            const auto input = manual && motion_ == RoverMotion::idle && !driveLocked()
+                ? manualInput(radio) : automaticInput(step);
             updatePhysics(input, step);
+            updateArm(step, radio);
+            if (armFrame) continue;
             const float rotation = std::remainder(yaw() - previousYaw, fullCircle);
             if (motion_ == RoverMotion::turning && !destination_) remainingTurn_ -= rotation;
             if (holdMast) {
                 auto& look = cameraLooks_.front();
-                look.angles.x = std::remainder(look.angles.x - rotation, fullCircle);
-                look.target.x = std::remainder(look.target.x - rotation, fullCircle);
+                const float remaining = look.target.x - look.angles.x;
+                look.angles.x = clampMastYaw(look.angles.x - rotation);
+                look.target.x = clampMastYaw(look.angles.x + remaining);
             }
-            updateLook(camera, radio, previousYaw, step);
+            if (!mast) updateLook(RoverCamera::mast, {}, step);
+            updateLook(camera, radio, step);
         }
+        if (steps > 0) lastAcceleration_ = (groundSpeed() - previousSpeed) / (steps * step);
     }
-    const float speed = groundSpeed();
-    const float acceleration = seconds > 0.0f ? (speed - previousSpeed) / seconds : 0.0f;
+    if (usingWatson()) camera = RoverCamera::watson;
     const auto chassis = chassisTransform();
-    const auto activeView = cameraView(chassis, camera, aspect);
-    RoverFrame frame{activeView, projection(aspect), chassis, {}, {}, {
-        .position = groundPosition(),
-        .yaw = yaw(),
-        .cameraYaw = std::atan2(-activeView[0][2], activeView[2][2]),
-        .camera = camera,
-        .speed = speed,
-        .acceleration = acceleration,
-        .relativeAltitude = chassis[3].y - spawnHeight_,
-        .motion = motion_,
-        .destination = destination_,
-    }};
+    const auto arm = armTransforms(chassis);
+    const auto mastParts = mastTransforms(chassis, cameraLooks_.front().angles);
+    const auto activeView = camera == RoverCamera::mast ? mastView(mastParts.back()) :
+        camera == RoverCamera::watson ? watsonView(arm.back()) : cameraView(chassis, camera, aspect);
+    RoverFrame frame{activeView, projection(aspect, camera), chassis, {}, {}, arm, mastParts,
+                     readTelemetry(camera, activeView, chassis[3].y)};
+    frame.telemetry.acceleration = lastAcceleration_;
     setRunningGearTransforms(frame);
     return frame;
 }
 
+RoverTelemetry Rover::telemetry(RoverCamera camera, float aspect) const {
+    if (usingWatson()) camera = RoverCamera::watson;
+    const auto chassis = chassisTransform();
+    return readTelemetry(camera, cameraView(chassis, camera, aspect), chassis[3].y);
+}
+
+RoverTelemetry Rover::readTelemetry(RoverCamera camera, const glm::mat4& activeView, float height) const {
+    return {
+        .position = groundPosition(),
+        .yaw = yaw(),
+        .cameraYaw = std::atan2(-activeView[0][2], activeView[2][2]),
+        .camera = camera,
+        .speed = groundSpeed(),
+        .acceleration = 0.0f,
+        .relativeAltitude = height - spawnHeight_,
+        .motion = motion_,
+        .destination = destination_,
+        .driveLocked = driveLocked(),
+        .emergency = emergency_,
+        .stopSwitchActive = stopSwitchActive_,
+        .armObstacle = armObstacle_,
+        .manualArm = manualArm_,
+        .arm = armStatus(),
+        .armModifier = armModifier_,
+        .armSwitchNeedsOff = !manualArmActive() && armSwitchStable_.value_or(false),
+        .jointLimits = jointLimits_,
+        .cameraPitch = std::asin(std::clamp(-activeView[1][2], -1.0f, 1.0f)),
+        .mastAngles = cameraLooks_.front().angles,
+        .zoom = cameraLooks_[static_cast<std::size_t>(camera)].zoom,
+        .tracking = trackTarget_,
+        .paused = paused_,
+        .routeFailed = routeFailed_,
+        .routeIndex = routeIndex_,
+        .routeSize = route_.size(),
+    };
+}
+
+void Rover::sampleManualDrive(const RadioSticks& radio) {
+    if (!radio.focused) {
+        // Loss of focus supplies synthetic zeros, not a throttle release.
+        if (manualDrive_ == ManualDrive::pivot) manualDrive_ = ManualDrive::waitForNeutral;
+        return;
+    }
+    if (manualDrive_ == ManualDrive::waitForNeutral) {
+        if (radio.forward != 0.0f) return;
+        manualDrive_ = ManualDrive::normal;
+    }
+    if (manualDrive_ == ManualDrive::pivot) {
+        if (radio.turn == 0.0f) {
+            manualDrive_ = radio.forward == 0.0f ? ManualDrive::normal : ManualDrive::waitForNeutral;
+        }
+    } else if (radio.turn != 0.0f && radio.forward == 0.0f && atRest()) {
+        manualDrive_ = ManualDrive::pivot;
+    }
+}
+
 Rover::DriveInput Rover::manualInput(RadioSticks radio) const {
+    if (manualDrive_ == ManualDrive::waitForNeutral) return {};
+    if (manualDrive_ == ManualDrive::pivot) {
+        const float rate = settings_.autopilot.maxPivotRate * std::max(0.0f, radio.forward);
+        // A zero pivot rate holds the wheels in the same stance as a terminal turn.
+        return {.pivotRate = std::copysign(rate, radio.turn)};
+    }
     const auto& drive = settings_.drive;
     const float curvature = drive.maxCurvature * radio.turn;
     if (radio.forward == 0.0f) return {.curvature = curvature};
@@ -352,16 +973,12 @@ void Rover::begin(RoverOrder order) {
     case OrderKind::move:
         beginDrive(order.amount);
         break;
+    case OrderKind::heading:
     case OrderKind::turn:
-        remainingTurn_ = order.amount;
+        remainingTurn_ = order.kind == OrderKind::turn ? order.amount : std::remainder(order.amount - yaw(), fullCircle);
         motion_ = RoverMotion::turning;
         break;
-    case OrderKind::tilt: {
-        auto& mast = cameraLooks_.front();
-        const float pitchLimit = settings_.camera.pitchLimit;
-        mast.target.y = std::clamp(mast.angles.y + order.amount, -pitchLimit, pitchLimit);
-        break;
-    }
+    case OrderKind::tilt:
     case OrderKind::point:
         break;
     }
@@ -427,7 +1044,7 @@ float Rover::pointMaxCurvature() const {
 }
 
 float Rover::terrainSpeedLimit(float slopeSquared) const {
-    return settings_.drive.targetSpeedLimit / (1.0f + settings_.autopilot.slopeSpeedReduction * slopeSquared);
+    return std::min(speedLimit_, maxSpeed() / (1.0f + settings_.autopilot.slopeSpeedReduction * slopeSquared));
 }
 
 float Rover::wheelSpeedLimit(float curvature, bool pivot) const {
@@ -489,11 +1106,18 @@ Rover::PointRoute::SpeedSample Rover::pointSpeedSample(const PointLeg& leg, floa
         brakingGrip = slopeReserve * std::sqrt(std::max(0.0f, longitudinalCapacity * longitudinalCapacity - sideLoad * sideLoad));
         brakingLimit *= 2.0f;
     }
+    const float capacity = std::min(brakingGrip, drive.brakeAcceleration);
+    const float deceleration = std::min(capacity + uphill, brakingLimit);
+    // On descents gravity uses part of the tire/brake capacity even at constant speed.
+    // Apply the same fraction to the planned limit before reserving grip for the final stop.
+    float reserve = 1.0f;
+    if (uphill < 0.0f) reserve = capacity > 0.0f ? std::max(0.0f, 1.0f + uphill / capacity) : 0.0f;
     return {
         .distance = routeDistance + along,
         .speed = std::min({curveSpeed, wheelLimit, terrainSpeedLimit(slopeSquared)}),
         .acceleration = std::min(longitudinalGrip, drive.motorAcceleration) - uphill,
-        .deceleration = std::min(std::min(brakingGrip, drive.brakeAcceleration) + uphill, brakingLimit),
+        .deceleration = deceleration,
+        .finishDeceleration = finishBrakeShare * std::clamp(deceleration, 0.0f, pointDeceleration() * reserve),
     };
 }
 
@@ -549,6 +1173,7 @@ bool Rover::profilePointRoute(PointRoute& route, float speed) const {
                 join.speed = std::min(join.speed, sample.speed);
                 join.acceleration = std::min(join.acceleration, sample.acceleration);
                 join.deceleration = std::min(join.deceleration, sample.deceleration);
+                join.finishDeceleration = std::min(join.finishDeceleration, sample.finishDeceleration);
             } else {
                 samples.push_back(sample);
             }
@@ -569,7 +1194,10 @@ bool Rover::profilePointRoute(PointRoute& route, float speed) const {
     for (std::size_t index = samples.size() - 1; index > 0; --index) {
         const auto next = samples[index];
         auto& current = samples[index - 1];
-        const float deceleration = std::min(current.deceleration, next.deceleration);
+        float deceleration = std::min(current.deceleration, next.deceleration);
+        if (routeIndex_ + 1 == route_.size()) {
+            deceleration = std::min({deceleration, current.finishDeceleration, next.finishDeceleration});
+        }
         const float brakeSpeedSquared = next.speed * next.speed + 2.0f * deceleration * (next.distance - current.distance);
         if (brakeSpeedSquared < 0.0f) return false;
         const float brakeSpeed = std::sqrt(brakeSpeedSquared);
@@ -838,12 +1466,66 @@ Rover::DriveInput Rover::followPointRoute() const {
     const float profileSpeed = std::lerp(previous->speed, next->speed, fraction);
     const float distanceLeft = std::max(distanceToGoal, samples.back().distance - pointProgress_);
     const auto limits = pointSpeedSample({position, heading, 0.0f, curvature}, 0.0f, 0.0f, wheelSpeedLimit(curvature));
-    const float targetSpeed = std::min({profileSpeed, limits.speed, autopilot.approachSpeedGain * distanceLeft});
+    float targetSpeed = std::min({profileSpeed, limits.speed, autopilot.approachSpeedGain * distanceLeft});
+    if (routeIndex_ + 1 == route_.size()) {
+        targetSpeed = std::min(targetSpeed, std::sqrt(2.0f * limits.finishDeceleration * distanceLeft));
+    }
     return {.speed = targetSpeed, .curvature = curvature};
+}
+
+Rover::DriveInput Rover::correctPointOvershoot(float seconds) {
+    const auto& autopilot = settings_.autopilot;
+    const auto position = groundPosition();
+    const auto delta = *destination_ - position;
+    const float distance = glm::length(delta);
+    const auto forward = forwardAt(yaw());
+    const auto brake = [&] {
+        pointAction_ = PointAction::brakeForPlan;
+        motion_ = RoverMotion::braking;
+        return DriveInput{};
+    };
+    if (distance > maxCorrectionDistance || glm::dot(delta, forward) >= 0.0f) return brake();
+
+    // Trace the arc in the direction of travel. Steering curvature changes sign in reverse.
+    const float limit = pointMaxCurvature();
+    const float curvature = std::clamp(2.0f * glm::dot(delta, rightOf(forward)) / (distance * distance),
+                                       -limit, limit);
+    PointLeg reverse{position, bearingTo(-forward), 0.0f, -curvature};
+    reverse.length = reverse.project(*destination_, 0.0f);
+    if (reverse.length <= 0.0f || reverse.length > maxCorrectionDistance || !reverse.fitsMap(mapLimit()) ||
+        glm::distance(reverse.positionAt(reverse.length), *destination_) >= autopilot.arrivalTolerance) return brake();
+
+    if (pointAction_ == PointAction::brakeForCorrection) {
+        pointAction_ = PointAction::reverseCorrection;
+        pointCorrectionUsed_ = true;
+        correctionDistance_ = 0.0f;
+        pointProgressCheckpoint_ = distance;
+        pointStallSeconds_ = 0.0f;
+    } else {
+        correctionDistance_ += groundSpeed() * seconds;
+    }
+    if (pointProgressCheckpoint_ - distance >= 0.01f) {
+        pointProgressCheckpoint_ = distance;
+        pointStallSeconds_ = 0.0f;
+    } else {
+        pointStallSeconds_ += seconds;
+    }
+    if (pointStallSeconds_ >= 3.0f || correctionDistance_ >= maxCorrectionDistance) return brake();
+    const float remaining = std::min(distance, maxCorrectionDistance - correctionDistance_);
+    const auto limits = pointSpeedSample(reverse, 0.0f, 0.0f, wheelSpeedLimit(curvature));
+    // Leave room for sideways slip and steering transients on uneven ground.
+    const float speed = std::min({0.9f * maxCorrectionSpeed, limits.speed, autopilot.approachSpeedGain * remaining,
+                                  std::sqrt(2.0f * limits.finishDeceleration * remaining)});
+    motion_ = RoverMotion::moving;
+    return {.speed = groundSpeed() < maxCorrectionSpeed ? -speed : 0.0f, .curvature = curvature};
 }
 
 Rover::DriveInput Rover::pointInput(float seconds, bool stopped, float turnSpeed) {
     constexpr int maxReplans = 6;
+    if (pointAction_ == PointAction::brakeForCorrection || pointAction_ == PointAction::reverseCorrection) {
+        if (pointAction_ == PointAction::brakeForCorrection && !stopped) return {};
+        return correctPointOvershoot(seconds);
+    }
     if (pointAction_ == PointAction::brakeForPlan) {
         if (!stopped) return {};
         pointAction_ = PointAction::plan;
@@ -862,7 +1544,7 @@ Rover::DriveInput Rover::pointInput(float seconds, bool stopped, float turnSpeed
     }
     if (pointAction_ == PointAction::plan) {
         if (pointReplans_++ >= maxReplans) {
-            finishDrive();
+            finishDrive(true);
             if (!stopped) {
                 pending_ = RoverOrder{};
                 motion_ = RoverMotion::braking;
@@ -872,7 +1554,7 @@ Rover::DriveInput Rover::pointInput(float seconds, bool stopped, float turnSpeed
         auto route = planPointRoute();
         if (!route) {
             if (stopped) {
-                finishDrive();
+                finishDrive(true);
             } else {
                 pointAction_ = PointAction::brakeForPlan;
                 motion_ = RoverMotion::braking;
@@ -914,11 +1596,18 @@ Rover::DriveInput Rover::pointInput(float seconds, bool stopped, float turnSpeed
     return followPointRoute();
 }
 
-void Rover::finishDrive() {
+void Rover::finishDrive(bool failed) {
+    if (destination_ && !moveAxis_) {
+        routeFailed_ = failed;
+        if (!failed) {
+            route_.clear();
+            routeIndex_ = 0;
+        }
+    }
+    if (trackTarget_) mastAim_.reset();
     destination_.reset();
     moveAxis_.reset();
-    pointRoute_ = {};
-    pointAction_ = PointAction::plan;
+    resetPointPlan();
     motion_ = RoverMotion::idle;
     if (alignViewWithRoute_) {
         auto& mast = cameraLooks_.front();
@@ -929,6 +1618,7 @@ void Rover::finishDrive() {
 }
 
 Rover::DriveInput Rover::automaticInput(float seconds) {
+    if (paused_) return {};
     const auto& autopilot = settings_.autopilot;
     const float turnSpeed = std::abs(yawRate());
     const float currentSpeed = groundSpeed();
@@ -952,13 +1642,31 @@ Rover::DriveInput Rover::automaticInput(float seconds) {
     }
 
     const auto position = groundPosition();
+    // Hand off to the next goal before the final stop. Replan from the actual entry speed.
+    constexpr float waypointRadius = 1.0f;
+    while (!moveAxis_ && routeIndex_ + 1 < route_.size() &&
+           glm::length(*destination_ - position) <= std::max(waypointRadius, autopilot.arrivalTolerance)) {
+        destination_ = route_[++routeIndex_];
+        pointCorrectionUsed_ = false;
+        resetPointPlan();
+        motion_ = RoverMotion::moving;
+    }
     const auto delta = *destination_ - position;
     const float progress = moveAxis_ ? glm::dot(delta, *moveAxis_) : glm::length(delta);
     const float distance = std::abs(progress);
+    // Only a forward approach to the last waypoint can arm a correction. A new
+    // destination behind the rover still uses the normal route planner.
+    if (!moveAxis_ && pointAction_ == PointAction::drive && !pointCorrectionUsed_ &&
+        routeIndex_ + 1 == route_.size() && pointLeg_ + 1 == pointRoute_.legCount &&
+        distance <= maxCorrectionDistance &&
+        (distance < autopilot.arrivalTolerance || glm::dot(delta, forwardAt(yaw())) <= 0.0f)) {
+        pointAction_ = PointAction::brakeForCorrection;
+        motion_ = RoverMotion::braking;
+    }
     if (distance < autopilot.arrivalTolerance) {
         if (stopped) {
             finishDrive();
-        } else if (!moveAxis_) {
+        } else if (!moveAxis_ && pointAction_ != PointAction::brakeForCorrection) {
             pointAction_ = PointAction::brakeForPlan;
             motion_ = RoverMotion::braking;
         }

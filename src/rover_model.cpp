@@ -1,23 +1,32 @@
 #include "rover_model.hpp"
-#include "settings.hpp"
+#include "paths.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+
+#include <glm/common.hpp>
+#include <glm/geometric.hpp>
 
 namespace {
 constexpr char modelName[] = "rover-mesh.bin";
 constexpr std::array staticModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '1'};
 constexpr std::array wheelModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '2'};
 constexpr std::array cameraModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '3'};
-constexpr std::array modelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '4'};
+constexpr std::array suspensionModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '4'};
+constexpr std::array armModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '5'};
+constexpr std::array watsonModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '6'};
+constexpr std::array mastModelSignature{'R', 'O', 'V', 'E', 'R', '0', '0', '7'};
 
 struct ModelHeader {
     std::array<char, 8> signature;
@@ -41,7 +50,8 @@ static_assert(sizeof(RoverVertex) == 32);
 static_assert(sizeof(StaticModelPart) == 28);
 static_assert(sizeof(RoverPart) == 32);
 static_assert(sizeof(RoverWheels) == roverWheelCount * 16);
-static_assert(sizeof(RoverCameraRig) == 40);
+static_assert(sizeof(RoverMastRig) == 24);
+static_assert(sizeof(RoverArmCamera) == 36);
 static_assert(sizeof(RoverSuspensionRig) == roverSuspensionPartCount * 12);
 
 [[noreturn]] void invalidModel(std::string_view reason) {
@@ -118,12 +128,92 @@ std::vector<RoverPart> readParts(ModelReader& reader, std::uint32_t count, bool 
     }
     return parts;
 }
+
+RoverArmRig readArm(ModelReader& reader, bool hasWatson) {
+    const auto pivots = reader.read<std::array<glm::vec3, roverArmJointCount>>();
+    const auto duration = reader.read<float>();
+    const auto count = reader.read<std::uint32_t>();
+    if (!std::ranges::all_of(pivots, finitePoint) || !std::isfinite(duration) || duration <= 0.0f || count < 2) {
+        invalidModel("arm geometry or animation length");
+    }
+
+    // The resource stores quaternions in W, X, Y, Z order.
+    using PackedPose = std::array<std::array<float, 4>, roverArmJointCount>;
+    const auto packed = reader.readArray<PackedPose>(count);
+    RoverArmRig arm{pivots, duration, {}};
+    arm.poses.reserve(count);
+    for (const auto& rotations : packed) {
+        RoverArmPose pose;
+        for (std::size_t joint = 0; joint < pose.size(); ++joint) {
+            const auto& q = rotations[joint];
+            const glm::quat rotation(q[0], q[1], q[2], q[3]);
+            if (!(std::abs(glm::dot(rotation, rotation) - 1.0f) <= 0.001f)) {
+                invalidModel("arm rotation");
+            }
+            pose[joint] = glm::normalize(rotation);
+        }
+        arm.poses.push_back(pose);
+    }
+    if (!std::ranges::all_of(arm.poses.front(), [](const auto& rotation) {
+            return std::abs(rotation.x) <= 0.0001f && std::abs(rotation.y) <= 0.0001f && std::abs(rotation.z) <= 0.0001f;
+        })) {
+        invalidModel("arm stowed pose");
+    }
+    if (hasWatson) {
+        const auto camera = reader.read<RoverArmCamera>();
+        if (!finitePoint(camera.eye) || !finitePoint(camera.forward) || !finitePoint(camera.up) ||
+            std::abs(glm::dot(camera.forward, camera.forward) - 1.0f) > 0.0001f ||
+            std::abs(glm::dot(camera.up, camera.up) - 1.0f) > 0.0001f ||
+            std::abs(glm::dot(camera.forward, camera.up)) > 0.0001f) {
+            invalidModel("WATSON optical frame");
+        }
+        arm.watson = camera;
+    }
+    return arm;
+}
+
+// Sample the surface once on load, including the interiors of long, thin
+// triangles on the arm tubes. Weld nearby samples across material seams.
+void sampleArmContacts(RoverModel& model) {
+    constexpr auto firstLink = 1 + roverWheelCount + roverSuspensionPartCount;
+    constexpr float spacing = 0.025f;
+    for (std::size_t link = 0; link < roverArmJointCount; ++link) {
+        std::set<std::array<float, 3>> cells;
+        const auto vertex = [&](std::size_t i) { return model.vertices[model.indices[i]].position; };
+        for (const auto& part : model.parts) {
+            if (part.transform != firstLink + link) continue;
+            for (std::size_t i = part.firstIndex; i < part.firstIndex + part.indexCount; i += 3) {
+                const auto a = vertex(i), b = vertex(i + 1), c = vertex(i + 2);
+                if (!finitePoint(a) || !finitePoint(b) || !finitePoint(c)) invalidModel("arm mesh position");
+                const float length = std::max({glm::length(a - b), glm::length(b - c), glm::length(c - a)});
+                // Bound subdivision even if an asset declares an excessive model radius.
+                constexpr float maxLinkSpan = 2.0f;
+                if (!(length <= std::min(maxLinkSpan, 2 * model.cameras.modelRadius))) invalidModel("arm triangle size");
+                const auto steps = std::max(1, static_cast<int>(std::ceil(length / spacing)));
+                const auto du = (b - a) / static_cast<float>(steps);
+                const auto dv = (c - a) / static_cast<float>(steps);
+                for (int u = 0; u <= steps; ++u) {
+                    for (int v = 0; v <= steps - u; ++v) {
+                        const auto p = a + du * static_cast<float>(u) + dv * static_cast<float>(v);
+                        const auto cell = glm::round(p / spacing);
+                        if (cells.insert({cell.x, cell.y, cell.z}).second) {
+                            model.arm->contactPoints[link].push_back(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 }
 
 RoverModel loadRoverModel() {
     ModelReader reader(executableDirectory() / modelName);
     const auto header = reader.read<ModelHeader>();
-    const bool hasSuspension = header.signature == modelSignature;
+    const bool hasMast = header.signature == mastModelSignature;
+    const bool hasWatson = hasMast || header.signature == watsonModelSignature;
+    const bool hasArm = hasWatson || header.signature == armModelSignature;
+    const bool hasSuspension = hasArm || header.signature == suspensionModelSignature;
     const bool hasCameras = hasSuspension || header.signature == cameraModelSignature;
     const bool articulated = hasCameras || header.signature == wheelModelSignature;
     if (!articulated && header.signature != staticModelSignature) invalidModel("resource version");
@@ -150,7 +240,13 @@ RoverModel loadRoverModel() {
         }
     }
 
-    const auto cameras = hasCameras ? reader.read<RoverCameraRig>() : RoverCameraRig{};
+    RoverCameraRig cameras;
+    if (hasCameras) {
+        cameras.frontMount = reader.read<glm::vec3>();
+        cameras.rearMount = reader.read<glm::vec3>();
+        cameras.modelCenter = reader.read<glm::vec3>();
+        cameras.modelRadius = reader.read<float>();
+    }
     if (!finitePoint(cameras.frontMount) || !finitePoint(cameras.rearMount) || !finitePoint(cameras.modelCenter) ||
         !std::isfinite(cameras.modelRadius) || cameras.modelRadius <= 0.0f) {
         invalidModel("camera geometry");
@@ -177,11 +273,20 @@ RoverModel loadRoverModel() {
         }
     }
 
+    auto arm = hasArm ? std::optional(readArm(reader, hasWatson)) : std::nullopt;
+    if (hasMast) {
+        cameras.mast = reader.read<RoverMastRig>();
+        if (!finitePoint(cameras.mast->yawPivot) || !finitePoint(cameras.mast->pitchPivot) ||
+            cameras.mast->pitchPivot.y <= cameras.mast->yawPivot.y) {
+            invalidModel("mast geometry");
+        }
+    }
     RoverModel model{
         .chassis = chassis,
         .wheels = wheels,
         .cameras = cameras,
         .suspension = suspension,
+        .arm = std::move(arm),
         .vertices = reader.readArray<RoverVertex>(header.vertexCount),
         .indices = reader.readArray<std::uint32_t>(header.indexCount),
         .parts = readParts(reader, header.partCount, articulated),
@@ -191,8 +296,11 @@ RoverModel loadRoverModel() {
         invalidModel("vertex index");
     }
     std::uint32_t nextIndex = 0;
-    std::array<bool, roverWheelCount + roverSuspensionPartCount> movingParts{};
-    const auto movingPartCount = hasSuspension ? movingParts.size() : articulated ? roverWheelCount : 0;
+    constexpr auto runningGearPartCount = roverWheelCount + roverSuspensionPartCount;
+    constexpr auto armEnd = runningGearPartCount + roverArmJointCount;
+    std::array<bool, armEnd + roverMastPartCount> movingParts{};
+    const auto movingPartCount = hasMast ? movingParts.size() : hasArm ? armEnd : hasSuspension ? runningGearPartCount
+                               : articulated ? roverWheelCount : 0;
     for (const auto& part : model.parts) {
         if (part.firstIndex != nextIndex || part.indexCount == 0 || part.indexCount % 3 != 0 ||
             part.indexCount > header.indexCount - nextIndex || part.texture >= header.textureCount) {
@@ -206,6 +314,7 @@ RoverModel loadRoverModel() {
     if (!std::ranges::all_of(std::span(movingParts).first(movingPartCount), [](bool present) { return present; })) {
         invalidModel("missing moving part geometry");
     }
+    if (model.arm) sampleArmContacts(model);
     if (header.textureCount > reader.remaining() / 12) invalidModel("texture count");
     model.textures.reserve(header.textureCount);
     for (std::uint32_t index = 0; index < header.textureCount; ++index) {

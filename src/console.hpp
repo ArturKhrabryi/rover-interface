@@ -1,23 +1,18 @@
 #pragma once
 
-#include "rover.hpp"
+#include "console_settings.hpp"
+#include "console_view.hpp"
+#include "rover_types.hpp"
 
-#include <array>
+#include <cstddef>
 #include <span>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
-using ConsoleCommand = std::variant<RoverOrder, RoverCamera>;
+#include <glm/vec2.hpp>
 
-struct ConsoleView {
-    std::string_view input;
-    std::size_t caret;
-    std::span<const std::string> log;
-    std::array<std::string_view, 6> suggestions;
-    std::string guide;
-};
+class Rover;
 
 class CommandConsole {
 public:
@@ -29,10 +24,19 @@ public:
     void moveToEdge(bool end);
     void browseHistory(int direction);
     void complete();
-    std::optional<ConsoleCommand> submit(RoverCamera camera = RoverCamera::mast);
+    void scroll(int lines);
+    RoverCamera submit(Rover& rover, RoverCamera camera);
+    void reportRouteFailure(std::size_t point);
+    void reportArmObstacle(ArmObstacle obstacle);
     ConsoleView view() const;
 
 private:
+    using Arguments = std::span<const std::string_view>;
+    RoverCamera cameraCommand(Arguments words, Rover& rover, RoverCamera active);
+    void armCommand(Arguments args, Rover& rover);
+    void navigation(Arguments args, Rover& rover, RoverCamera camera);
+    void help(std::string_view topic);
+    void report(RoverOrderResult result, std::string message);
     void append(std::string message);
     std::size_t wordStart() const;
 
@@ -47,4 +51,6 @@ private:
     std::string historyDraft_;
     std::size_t historyDraftCaret_ = 0;
     std::vector<std::string> log_;
+    std::size_t scrollOffset_ = 0;
+    std::vector<glm::vec2> waypoints_;
 };
