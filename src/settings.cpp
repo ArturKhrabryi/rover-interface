@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <numbers>
 #include <stdexcept>
@@ -130,7 +131,6 @@ Settings loadSettings(const std::filesystem::path& path) {
     // Older ini files specified a common pitch range and a shared Hazcam angle.
     float legacyPitchLimit = 0.0f, legacyHazardPitch = 0.0f;
     auto fields = std::to_array<Field>({
-        {"simulation.frame_rate_hz", &settings.frameRate, positive, 1000},
         {"simulation.max_frame_seconds", &settings.maxFrameSeconds, positive, 1},
         {"simulation.physics_step_hz", &physics.stepHz, 1, 1000},
         {"physics.gravity_mps2", &physics.gravity, 0},
@@ -250,6 +250,10 @@ Settings loadSettings(const std::filesystem::path& path) {
             configError(path, lineNumber, "Expected key = value inside a section");
         }
         const auto key = sectionPrefix + std::string(trim(entry.substr(0, equals)));
+        if (key == "simulation.frame_rate_hz") {
+            std::fprintf(stderr, "mars.ini line %zu - ignoring obsolete frame_rate_hz. Use Launch settings.\n", lineNumber);
+            continue;
+        }
         const auto field = std::ranges::find(fields, key, &Field::key);
         if (field == fields.end()) configError(path, lineNumber, "Unknown setting " + key);
         if (field->line != 0) configError(path, lineNumber, "Duplicate setting " + key);

@@ -8,7 +8,6 @@
 
 struct Settings {
     RoverSettings rover;
-    double frameRate;
     double maxFrameSeconds;
     RadioSettings radio;
     ConsoleSettings console;

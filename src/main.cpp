@@ -1,5 +1,6 @@
 #include "console.hpp"
 #include "hud.hpp"
+#include "launcher.hpp"
 #include "paths.hpp"
 #include "renderer.hpp"
 #include "rover.hpp"
@@ -12,10 +13,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <exception>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -364,29 +365,14 @@ struct Glfw {
     ~Glfw() { glfwTerminate(); }
 };
 
-void run() {
+void simulate(const LaunchSettings& launchSettings, bool& presented) {
+    const auto window = Launcher::openSimulation(launchSettings);
+    Renderer renderer(window.get(), launchSettings);
     const auto settings = loadSettings(executableDirectory() / "mars.ini");
     auto model = loadRoverModel();
-    const Glfw glfw;
-    GLFWmonitor* monitor = glfwGetPrimaryMonitor();
-    const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
-    if (!mode) {
-        throw std::runtime_error("Could not get the primary monitor's video mode");
-    }
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_RED_BITS, mode->redBits);
-    glfwWindowHint(GLFW_GREEN_BITS, mode->greenBits);
-    glfwWindowHint(GLFW_BLUE_BITS, mode->blueBits);
-    glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
-    const std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)> window(
-        glfwCreateWindow(mode->width, mode->height, "Mars Surface", monitor, nullptr), glfwDestroyWindow);
-    if (!window) {
-        throw std::runtime_error("Could not create window");
-    }
-
     const Terrain terrain;
     Rover rover(terrain, settings.rover, model.chassis, model.wheels, model.cameras, model.suspension, std::move(model.arm));
-    Renderer renderer(window.get(), terrain, std::move(model));
+    renderer.loadScene(terrain, std::move(model));
     AppInput input(settings, rover, terrain);
     connectInput(window.get(), input);
 
@@ -394,7 +380,7 @@ void run() {
     bool routeFailed = false;
     ArmObstacle armObstacle = ArmObstacle::none;
     hud::TelemetryAverage telemetryAverage(rover.telemetry(input.camera));
-    const double frameInterval = 1.0 / settings.frameRate;
+    const double frameInterval = launchSettings.fps ? 1.0 / launchSettings.fps : 0.0;
     double previous = glfwGetTime();
     while (!glfwWindowShouldClose(window.get())) {
         glfwPollEvents();
@@ -462,13 +448,37 @@ void run() {
                 ? hud::hitTest(extent, *cursor, input.mode, false, input.selection) : hud::ControlHit::none,
             .readings = telemetryAverage.update(frame.telemetry, seconds),
         };
-        renderer.draw(frame, controls, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+        if (renderer.draw(frame, controls, width, height) && !presented) {
+            presented = true;
+            try {
+                launch::save(launch::configPath(), launchSettings);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Could not save launch settings - %s\n", error.what());
+            }
+        }
+    }
+}
+
+void run() {
+    const Glfw glfw;
+    std::optional<LaunchSettings> settings;
+    std::string message;
+    while ((settings = Launcher::show(settings, message))) {
+        bool presented = false;
+        try {
+            simulate(*settings, presented);
+            return;
+        } catch (const std::exception& error) {
+            if (presented) throw;
+            message = std::string("Launch failed - ") + error.what();
+            std::fprintf(stderr, "%s\n", message.c_str());
+        }
     }
 }
 }
 
 int main(int argc, char** argv) {
-    constexpr char usage[] = "Usage: mars [--help]\nReads mars.ini beside the executable.\n";
+    constexpr char usage[] = "Usage: mars [--help]\nOpens Launch settings. Reads mars.ini beside the executable.\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::fputs(usage, stdout);
         return 0;

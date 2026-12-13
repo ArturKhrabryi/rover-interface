@@ -3,6 +3,7 @@ project(mars_surface LANGUAGES C CXX)
 
 find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
 find_package(Threads REQUIRED)
+find_package(Freetype REQUIRED)
 
 include(FetchContent)
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "Build GLFW documentation")
@@ -38,12 +39,45 @@ foreach(material IN ITEMS terrain rover hud)
     endforeach()
 endforeach()
 
-add_executable(mars src/main.cpp src/terrain.cpp src/terrain_lod.cpp src/renderer.cpp src/hud.cpp src/surface_material.cpp src/rover.cpp src/console.cpp
-    src/rover_physics.cpp src/rover_model.cpp src/settings.cpp ${shader_headers})
-target_compile_features(mars PRIVATE cxx_std_20)
-set_target_properties(mars PROPERTIES CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_library(mars_config_core STATIC src/settings.cpp src/launch_settings.cpp)
+target_compile_features(mars_config_core PUBLIC cxx_std_20)
+target_include_directories(mars_config_core PUBLIC src)
+target_link_libraries(mars_config_core PRIVATE glm::glm)
+
+add_library(mars_core STATIC
+    src/terrain.cpp src/rover.cpp src/rover_physics.cpp src/rover_model.cpp
+    src/console.cpp src/hud.cpp src/launcher_font.cpp)
+target_link_libraries(mars_core PUBLIC mars_config_core glm::glm PRIVATE Threads::Threads Freetype::Freetype)
+
+option(MARS_ENABLE_PCH "Precompile standard library and GLM headers for mars_core" OFF)
+if(MARS_ENABLE_PCH)
+    target_precompile_headers(mars_core PRIVATE
+        <algorithm> <array> <cmath> <cstdint> <memory> <optional> <span> <string> <string_view> <vector>
+        <glm/vec2.hpp> <glm/vec3.hpp> <glm/vec4.hpp> <glm/mat4x4.hpp>)
+endif()
+
+add_executable(mars src/main.cpp src/launcher.cpp src/terrain_lod.cpp src/renderer.cpp
+    src/surface_material.cpp src/shaders.cpp ${shader_headers})
 target_include_directories(mars PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(mars PRIVATE Vulkan::Vulkan glfw glm::glm Threads::Threads)
+target_link_libraries(mars PRIVATE mars_core Vulkan::Vulkan glfw Threads::Threads)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    get_target_property(glfw_imported glfw IMPORTED)
+    if(glfw_imported)
+        include(CheckLibraryExists)
+        check_library_exists(glfw glfwGetX11Monitor "" MARS_GLFW_HAS_X11)
+    else()
+        set(MARS_GLFW_HAS_X11 ${GLFW_BUILD_X11})
+    endif()
+    if(MARS_GLFW_HAS_X11)
+        find_package(X11 REQUIRED COMPONENTS Xrandr)
+        target_sources(mars PRIVATE src/x11_refresh.cpp)
+        target_compile_definitions(mars PRIVATE MARS_X11)
+        target_link_libraries(mars PRIVATE X11::Xrandr)
+    endif()
+endif()
 
 set(mars_symlink_default OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
