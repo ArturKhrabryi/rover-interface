@@ -6,6 +6,28 @@ switch between onboard cameras, and operate the robotic arm.
 
 Controls (PDF) — [English](docs/en/controls.pdf) · [Polish](docs/pl/sterowanie.pdf)
 
+## Download and run
+
+Open [GitHub Releases](https://github.com/ArturKhrabryi/rover-interface/releases)
+and download the archive for your platform. Extract the whole directory into a
+writable location. Keep the executable, configuration, fonts and assets together.
+Both builds require a Vulkan-capable GPU and driver.
+
+- **Windows x64** — extract the `windows-x64.zip` archive and run `mars.exe`.
+  Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+  if it is missing.
+- **Ubuntu 24.04 or Linux Mint 22 x64** — extract the `linux-x64.tar.gz` archive.
+  Install the runtime libraries and start the simulator from the extracted directory.
+
+```bash
+sudo apt update
+sudo apt install libvulkan1 libglfw3 libfreetype6 libx11-6 libxrandr2
+./mars
+```
+
+To verify a download, compare its SHA-256 hash with the matching line in
+`SHA256SUMS`. Use `Get-FileHash` in PowerShell or `sha256sum` on Linux.
+
 ## Build and run
 
 Run the commands from the repository root. Both platforms require CMake 3.24

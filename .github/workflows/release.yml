@@ -1,0 +1,175 @@
+name: Build and release Mars Surface
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    name: Build and test ${{ matrix.platform }} x64
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+          - platform: windows
+            runner: windows-2022
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libvulkan-dev glslang-tools \
+            libfreetype-dev libglfw3-dev libglm-dev libx11-dev libxrandr-dev
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DMARS_SYMLINK_ASSETS=OFF
+
+      - name: Install Vulkan SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = '1.4.328.1'
+          $sdk = "$version/windows/vulkan_sdk.exe"
+          $installer = "$env:RUNNER_TEMP\vulkan_sdk.exe"
+          $checksum = Invoke-RestMethod "https://sdk.lunarg.com/sdk/sha/$sdk.json"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$sdk" -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $checksum.sha) {
+            throw 'Vulkan SDK checksum mismatch'
+          }
+          $process = Start-Process $installer -Wait -PassThru -ArgumentList @(
+            '--accept-licenses', '--default-answer', '--confirm-command', 'install', 'copy_only=1'
+          )
+          if ($process.ExitCode -ne 0) { throw "SDK installer failed with $($process.ExitCode)" }
+          "VULKAN_SDK=C:\VulkanSDK\$version" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\$version\Bin" >> $env:GITHUB_PATH
+
+      - name: Configure Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installed = "$env:GITHUB_WORKSPACE\vcpkg_installed"
+          vcpkg install freetype:x64-windows glfw3:x64-windows glm:x64-windows "--x-install-root=$installed"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            "-DVCPKG_INSTALLED_DIR=$installed" -DVCPKG_APPLOCAL_DEPS=ON `
+            -DBUILD_TESTING=ON -DMARS_SYMLINK_ASSETS=OFF
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+      - name: Package and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then version="$GITHUB_REF_NAME"; fi
+          name="Mars-Surface-$version-${{ matrix.platform }}-x64"
+          package="stage/$name"
+          mkdir -p "$package"/{docs/en,docs/pl,licenses} dist verify
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            out=build/Release
+            exe=mars.exe
+            test -s "$out/freetype.dll"
+            cp "$out"/*.dll "$package/"
+            for license in vcpkg_installed/x64-windows/share/*/copyright; do
+              port=$(basename "$(dirname "$license")")
+              cp "$license" "$package/licenses/$port.txt"
+            done
+            test -s "$package/licenses/freetype.txt"
+            test -s "$package/licenses/glfw3.txt"
+            test -s "$package/licenses/glm.txt"
+          else
+            out=build
+            exe=mars
+            cp /usr/share/doc/libglm-dev/copyright "$package/licenses/glm.txt"
+          fi
+          cp "$out"/{"$exe",mars.ini,rover-mesh.bin,mars-regolith.ppm} "$package/"
+          cp -R "$out/fonts" "$package/"
+          for pdf in docs/en/controls.pdf docs/pl/sterowanie.pdf; do
+            test "$(head -c 5 "$pdf")" = '%PDF-'
+          done
+          cp docs/en/controls.pdf "$package/docs/en/"
+          cp docs/pl/sterowanie.pdf "$package/docs/pl/"
+          cp README.md "$package/"
+          test -s "$package/$exe"
+          cmp mars.ini "$package/mars.ini"
+          for file in rover-mesh.bin mars-regolith.ppm fonts/JetBrainsMono-Regular.ttf fonts/OFL.txt; do
+            test -s "$package/$file"
+            cmp "assets/$file" "$package/$file"
+          done
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            archive="$name.zip"
+            (cd stage && cmake -E tar cf "../dist/$archive" --format=zip "$name")
+          else
+            archive="$name.tar.gz"
+            tar -C stage -czf "dist/$archive" "$name"
+          fi
+          (cd verify && cmake -E tar xf "../dist/$archive")
+          diff -r "$package" "verify/$name"
+          test -z "$(find "verify/$name" -type l -print -quit)"
+          if [[ "$RUNNER_OS" == Linux ]]; then test -x "verify/$name/mars"; fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mars-${{ matrix.platform }}-x64
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish stable release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mars-*-x64
+          merge-multiple: true
+          path: dist
+
+      - name: Publish archives and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          linux="Mars-Surface-$tag-linux-x64.tar.gz"
+          windows="Mars-Surface-$tag-windows-x64.zip"
+          sha256sum "$linux" "$windows" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat > notes.md <<'NOTES'
+          Drive a six-wheeled rover across Mars, set autopilot waypoints, switch
+          between onboard cameras and operate the robotic arm.
+
+          Download the archive for your platform and extract it into a writable folder.
+          Both builds require a Vulkan-capable GPU and driver.
+
+          - **Windows x64** — run `mars.exe`. Install the [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if needed.
+          - **Ubuntu 24.04 / Linux Mint 22 x64** — run `sudo apt install libvulkan1 libglfw3 libfreetype6 libx11-6 libxrandr2`, then `./mars`.
+
+          The archives include English and Polish controls in `docs/`. Edit `mars.ini` to change settings.
+          NOTES
+          gh release create "$tag" "$linux" "$windows" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Mars Surface $tag" --notes-file notes.md
