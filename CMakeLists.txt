@@ -45,20 +45,34 @@ set_target_properties(mars PROPERTIES CXX_EXTENSIONS OFF)
 target_include_directories(mars PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(mars PRIVATE Vulkan::Vulkan glfw glm::glm Threads::Threads)
 
-set(rover_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/rover-mesh.bin")
-add_custom_target(mars_rover_asset
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mars>"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${rover_asset}" "$<TARGET_FILE_DIR:mars>/rover-mesh.bin"
-    DEPENDS "${rover_asset}"
-    VERBATIM
-)
-set(regolith_asset "${CMAKE_CURRENT_SOURCE_DIR}/assets/mars-regolith.ppm")
-add_custom_target(mars_surface_asset
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mars>"
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${regolith_asset}" "$<TARGET_FILE_DIR:mars>/mars-regolith.ppm"
-    DEPENDS "${regolith_asset}"
-    VERBATIM
-)
+set(mars_symlink_default OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(mars_symlink_default ON)
+endif()
+option(MARS_SYMLINK_ASSETS "Link runtime assets to the source tree instead of copying them" ${mars_symlink_default})
+
+function(mars_asset target name)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/assets/${name}")
+    if(ARGN)
+        set(inputs ${ARGN})
+        list(TRANSFORM inputs PREPEND "${source}/")
+    else()
+        set(inputs "${source}")
+    endif()
+    add_custom_target(${target}
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=${source}" "-DOUTPUT_DIR=$<TARGET_FILE_DIR:mars>"
+                "-DFILES=${ARGN}" "-DSYMLINK=${MARS_SYMLINK_ASSETS}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_asset.cmake"
+        DEPENDS ${inputs}
+        VERBATIM
+    )
+endfunction()
+
+mars_asset(mars_rover_asset rover-mesh.bin)
+mars_asset(mars_surface_asset mars-regolith.ppm)
+# JetBrains Mono Regular from https://github.com/JetBrains/JetBrainsMono/tree/v2.304
+mars_asset(mars_launcher_font fonts JetBrainsMono-Regular.ttf OFL.txt)
+
 set(mars_ini "${CMAKE_CURRENT_SOURCE_DIR}/mars.ini")
 set(copy_default_ini "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_default_ini.cmake")
 add_custom_target(mars_config
@@ -67,4 +81,4 @@ add_custom_target(mars_config
     DEPENDS "${mars_ini}" "${copy_default_ini}"
     VERBATIM
 )
-add_dependencies(mars mars_rover_asset mars_surface_asset mars_config)
+add_dependencies(mars mars_rover_asset mars_surface_asset mars_launcher_font mars_config)
