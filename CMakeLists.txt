@@ -116,3 +116,16 @@ add_custom_target(mars_config
     VERBATIM
 )
 add_dependencies(mars mars_rover_asset mars_surface_asset mars_launcher_font mars_config)
+
+option(BUILD_TESTING "Build tests" OFF)
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(launch_tests tests/launch_settings.cpp)
+    target_link_libraries(launch_tests PRIVATE mars_config_core)
+    add_test(NAME launch_settings COMMAND launch_tests "${CMAKE_CURRENT_BINARY_DIR}/launch-test" "${mars_ini}")
+
+    add_executable(terminal_tests tests/terminal.cpp)
+    target_link_libraries(terminal_tests PRIVATE mars_core)
+    add_dependencies(terminal_tests mars_rover_asset mars_launcher_font)
+    add_test(NAME terminal COMMAND terminal_tests "${mars_ini}")
+endif()
